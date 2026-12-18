@@ -15,6 +15,9 @@ import kotlin.math.abs
  */
 class FaceDetectorGate {
 
+    @Volatile
+    var minFaceWidthRatio: Float = MIN_FACE_WIDTH_RATIO
+
     private val options = FaceDetectorOptions.Builder()
         .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
         .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
@@ -72,7 +75,7 @@ class FaceDetectorGate {
                 reason = DropReason.YAW_TOO_LARGE
             )
 
-            faceWidthRatio < MIN_FACE_WIDTH_RATIO -> GateEvaluation.Dropped(
+            faceWidthRatio < minFaceWidthRatio -> GateEvaluation.Dropped(
                 faceWidthRatio = faceWidthRatio,
                 headYawDegrees = headYawDegrees,
                 reason = DropReason.FACE_TOO_SMALL
@@ -114,6 +117,6 @@ class FaceDetectorGate {
     companion object {
         const val MAX_YAW_DEGREES = 30f
         const val MIN_FACE_WIDTH_RATIO = 0.12f
-        private const val DETECTOR_MIN_FACE_SIZE = 0.14f
+        private const val DETECTOR_MIN_FACE_SIZE = 0.08f
     }
 }

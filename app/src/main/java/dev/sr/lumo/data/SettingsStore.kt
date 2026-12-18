@@ -7,7 +7,9 @@ data class AppSettings(
     val teacherCooldownSec: Int = SettingsStore.DEFAULT_TEACHER_COOLDOWN_SEC,
     val guestCooldownSec: Int = SettingsStore.DEFAULT_GUEST_COOLDOWN_SEC,
     val showDebugHud: Boolean = SettingsStore.DEFAULT_SHOW_DEBUG_HUD,
-    val adminPin: String = SettingsStore.DEFAULT_ADMIN_PIN
+    val adminPin: String = SettingsStore.DEFAULT_ADMIN_PIN,
+    val matchThreshold: Float = SettingsStore.DEFAULT_MATCH_THRESHOLD,
+    val minFaceWidthRatio: Float = SettingsStore.DEFAULT_MIN_FACE_WIDTH_RATIO
 )
 
 class SettingsStore(context: Context) {
@@ -25,7 +27,11 @@ class SettingsStore(context: Context) {
         showDebugHud = prefs.getBoolean(KEY_SHOW_DEBUG_HUD, DEFAULT_SHOW_DEBUG_HUD),
         adminPin = prefs.getString(KEY_ADMIN_PIN, DEFAULT_ADMIN_PIN)
             ?.takeIf { it.length == 4 }
-            ?: DEFAULT_ADMIN_PIN
+            ?: DEFAULT_ADMIN_PIN,
+        matchThreshold = prefs.getFloat(KEY_MATCH_THRESHOLD, DEFAULT_MATCH_THRESHOLD)
+            .coerceIn(0.35f, 0.75f),
+        minFaceWidthRatio = prefs.getFloat(KEY_MIN_FACE_WIDTH_RATIO, DEFAULT_MIN_FACE_WIDTH_RATIO)
+            .coerceIn(0.08f, 0.28f)
     )
 
     fun setTeacherCooldownSec(seconds: Int): AppSettings {
@@ -52,16 +58,32 @@ class SettingsStore(context: Context) {
         return getSettings()
     }
 
+    fun setMatchThreshold(threshold: Float): AppSettings {
+        val clamped = threshold.coerceIn(0.35f, 0.75f)
+        prefs.edit { putFloat(KEY_MATCH_THRESHOLD, clamped) }
+        return getSettings()
+    }
+
+    fun setMinFaceWidthRatio(ratio: Float): AppSettings {
+        val clamped = ratio.coerceIn(0.08f, 0.28f)
+        prefs.edit { putFloat(KEY_MIN_FACE_WIDTH_RATIO, clamped) }
+        return getSettings()
+    }
+
     companion object {
         private const val PREFS_NAME = "lumo_settings"
         private const val KEY_TEACHER_COOLDOWN_SEC = "teacher_cooldown_sec"
         private const val KEY_GUEST_COOLDOWN_SEC = "guest_cooldown_sec"
         private const val KEY_SHOW_DEBUG_HUD = "show_debug_hud"
         private const val KEY_ADMIN_PIN = "admin_pin"
+        private const val KEY_MATCH_THRESHOLD = "match_threshold"
+        private const val KEY_MIN_FACE_WIDTH_RATIO = "min_face_width_ratio"
 
         const val DEFAULT_TEACHER_COOLDOWN_SEC = 10
         const val DEFAULT_GUEST_COOLDOWN_SEC = 5
         const val DEFAULT_SHOW_DEBUG_HUD = true
         const val DEFAULT_ADMIN_PIN = "1234"
+        const val DEFAULT_MATCH_THRESHOLD = 0.55f
+        const val DEFAULT_MIN_FACE_WIDTH_RATIO = 0.12f
     }
 }

@@ -23,9 +23,20 @@ class GreetingDecisionEngine(
     private var pendingGender: String? = null
     private var pendingGenderFrames = 0
 
+    @Volatile
+    private var highMatchThreshold: Float = DEFAULT_HIGH_MATCH_THRESHOLD
+    @Volatile
+    private var mediumMatchThreshold: Float = DEFAULT_MEDIUM_MATCH_THRESHOLD
+
     fun updateCooldowns(teacherMs: Long, guestMs: Long) {
         teacherCooldownMs = teacherMs.coerceAtLeast(0L)
         guestCooldownMs = guestMs.coerceAtLeast(0L)
+    }
+
+    fun updateMatchThreshold(highThreshold: Float) {
+        val clamped = highThreshold.coerceIn(MIN_MATCH_THRESHOLD, MAX_MATCH_THRESHOLD)
+        highMatchThreshold = clamped
+        mediumMatchThreshold = (clamped - 0.13f).coerceAtLeast(MIN_MEDIUM_THRESHOLD)
     }
 
     fun resetCooldowns() {
@@ -47,11 +58,11 @@ class GreetingDecisionEngine(
         val singleTeacher = enrolledTeacherCount == 1
 
         // 1. Two-tier teacher match branch
-        if (teacher != null && score >= MEDIUM_MATCH_THRESHOLD) {
+        if (teacher != null && score >= mediumMatchThreshold) {
             resetGuestBuffer()
 
             val isHighConfidence =
-                score >= HIGH_MATCH_THRESHOLD && (margin >= HIGH_MARGIN_THRESHOLD || singleTeacher)
+                score >= highMatchThreshold && (margin >= HIGH_MARGIN_THRESHOLD || singleTeacher)
             val isMediumConfidence =
                 margin >= MEDIUM_MARGIN_THRESHOLD || singleTeacher
 
@@ -181,8 +192,11 @@ class GreetingDecisionEngine(
     }
 
     companion object {
-        private const val HIGH_MATCH_THRESHOLD = 0.55f
-        private const val MEDIUM_MATCH_THRESHOLD = 0.42f
+        private const val DEFAULT_HIGH_MATCH_THRESHOLD = 0.55f
+        private const val DEFAULT_MEDIUM_MATCH_THRESHOLD = 0.42f
+        private const val MIN_MATCH_THRESHOLD = 0.35f
+        private const val MAX_MATCH_THRESHOLD = 0.75f
+        private const val MIN_MEDIUM_THRESHOLD = 0.30f
         private const val HIGH_MARGIN_THRESHOLD = 0.08f
         private const val MEDIUM_MARGIN_THRESHOLD = 0.06f
         private const val GENDER_CONFIDENCE_THRESHOLD = 0.85f

@@ -196,6 +196,8 @@ fun BotScreen(
                 onDismissStatus = viewModel::clearAdminStatus,
                 onTeacherCooldownChange = viewModel::updateTeacherCooldownSec,
                 onGuestCooldownChange = viewModel::updateGuestCooldownSec,
+                onMatchThresholdChange = viewModel::updateMatchThreshold,
+                onMinFaceWidthRatioChange = viewModel::updateMinFaceWidthRatio,
                 onShowDebugHudChange = viewModel::updateShowDebugHud,
                 onExportZip = viewModel::exportBackup,
                 onImportZip = viewModel::importBackup,
@@ -237,6 +239,8 @@ fun BotContent(
     ) {
         BotEyes(
             isFaceDetected = uiState.isFaceDetected,
+            faceOffsetX = uiState.faceOffsetX,
+            faceOffsetY = uiState.faceOffsetY,
             greetingEvent = uiState.greetingEvent,
             modifier = Modifier
                 .align(Alignment.Center)
@@ -257,8 +261,8 @@ fun BotContent(
         val greetEvent = uiState.greetingEvent as? GreetingEvent.Greet
         AnimatedVisibility(
             visible = greetEvent != null,
-            enter = fadeIn(tween(220)) + slideInVertically(tween(240)) { it / 3 },
-            exit = fadeOut(tween(220)),
+            enter = fadeIn(tween(240)) + slideInVertically(tween(260, easing = FastOutSlowInEasing)) { it / 3 },
+            exit = fadeOut(tween(240)),
             modifier = Modifier
                 .align(Alignment.Center)
                 .padding(top = 224.dp, start = 24.dp, end = 24.dp)
@@ -282,7 +286,19 @@ fun BotContent(
                     .safeDrawingPadding()
                     .padding(16.dp)
             )
-        } else if (!hasCameraPermission) {
+        } else if (hasCameraPermission) {
+            Text(
+                text = "LUMO",
+                color = EyeCyan.copy(alpha = 0.24f),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 6.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .safeDrawingPadding()
+                    .padding(bottom = 24.dp)
+            )
+        } else {
             CameraPermissionOverlay(
                 onRequestPermission = onRequestPermission,
                 modifier = Modifier
@@ -379,6 +395,8 @@ private fun AdminPinDialog(
 @Composable
 private fun BotEyes(
     isFaceDetected: Boolean,
+    faceOffsetX: Float,
+    faceOffsetY: Float,
     greetingEvent: GreetingEvent,
     modifier: Modifier = Modifier
 ) {
@@ -389,14 +407,14 @@ private fun BotEyes(
     val blinkScaleY = remember { Animatable(1f) }
     val infiniteTransition = rememberInfiniteTransition(label = "BotEyeIdle")
 
-    val idleGazeX by infiniteTransition.animateFloat(
-        initialValue = -10f,
-        targetValue = 10f,
+    val idleBreathScale by infiniteTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.035f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3600, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 2800, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "IdleGazeX"
+        label = "IdleBreathScale"
     )
 
     val idleGlowAlpha by infiniteTransition.animateFloat(
@@ -419,12 +437,13 @@ private fun BotEyes(
         label = "EyeColor"
     )
 
+    val targetScale = when {
+        isGreeting -> 1.12f
+        isFaceDetected -> 1.07f
+        else -> idleBreathScale
+    }
     val focusScale by animateFloatAsState(
-        targetValue = when {
-            isGreeting -> 1.12f
-            isFaceDetected -> 1.07f
-            else -> 1f
-        },
+        targetValue = targetScale,
         animationSpec = tween(durationMillis = 250),
         label = "FocusScale"
     )
@@ -433,6 +452,18 @@ private fun BotEyes(
         targetValue = if (isGreeting) 1f else 0f,
         animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
         label = "GreetSquint"
+    )
+
+    val gazeOffsetX by animateFloatAsState(
+        targetValue = if (isFaceDetected) faceOffsetX.coerceIn(-1f, 1f) * 28f else 0f,
+        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        label = "GazeOffsetX"
+    )
+
+    val gazeOffsetY by animateFloatAsState(
+        targetValue = if (isFaceDetected) faceOffsetY.coerceIn(-1f, 1f) * 18f else 0f,
+        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        label = "GazeOffsetY"
     )
 
     LaunchedEffect(isGreeting) {
@@ -457,8 +488,6 @@ private fun BotEyes(
         }
     }
 
-    val gazeOffsetX = if (isFaceDetected || isGreeting) 0f else idleGazeX
-
     Canvas(
         modifier = modifier
             .width(300.dp)
@@ -469,7 +498,7 @@ private fun BotEyes(
         val eyeHeight = (baseEyeHeight * blinkScaleY.value).coerceAtLeast(8f)
         val corner = CornerRadius(eyeWidth / 2f, eyeWidth / 2f)
 
-        val centerY = size.height / 2f
+        val centerY = size.height / 2f + gazeOffsetY
         val leftCenterX = size.width * 0.28f + gazeOffsetX
         val rightCenterX = size.width * 0.72f + gazeOffsetX
 

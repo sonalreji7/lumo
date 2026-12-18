@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -49,6 +50,8 @@ data class BotUiState(
     val totalMs: Long = 0L,
     val faceWidthRatio: Float = 0f,
     val headYawDegrees: Float = 0f,
+    val faceOffsetX: Float = 0f,
+    val faceOffsetY: Float = 0f,
     val topMatchName: String? = null,
     val matchScore: Float = 0f,
     val matchMargin: Float = 0f,
@@ -111,11 +114,13 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         val initialSettings = settingsStore.getSettings()
+        faceDetectorGate.minFaceWidthRatio = initialSettings.minFaceWidthRatio
         synchronized(decisionLock) {
             greetingDecisionEngine.updateCooldowns(
                 teacherMs = initialSettings.teacherCooldownSec * 1000L,
                 guestMs = initialSettings.guestCooldownSec * 1000L
             )
+            greetingDecisionEngine.updateMatchThreshold(initialSettings.matchThreshold)
         }
         _uiState.update { it.copy(settings = initialSettings) }
 
@@ -168,6 +173,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isAdminOpen = true,
                     greetingEvent = GreetingEvent.Idle,
+                    faceOffsetX = 0f,
+                    faceOffsetY = 0f,
                     adminStatusMessage = null
                 )
             }
@@ -205,6 +212,20 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateShowDebugHud(show: Boolean) {
         val updated = settingsStore.setShowDebugHud(show)
+        _uiState.update { it.copy(settings = updated) }
+    }
+
+    fun updateMatchThreshold(threshold: Float) {
+        val updated = settingsStore.setMatchThreshold(threshold)
+        synchronized(decisionLock) {
+            greetingDecisionEngine.updateMatchThreshold(updated.matchThreshold)
+        }
+        _uiState.update { it.copy(settings = updated) }
+    }
+
+    fun updateMinFaceWidthRatio(ratio: Float) {
+        val updated = settingsStore.setMinFaceWidthRatio(ratio)
+        faceDetectorGate.minFaceWidthRatio = updated.minFaceWidthRatio
         _uiState.update { it.copy(settings = updated) }
     }
 
@@ -373,6 +394,12 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
 
         when (evaluation) {
             is GateEvaluation.Accepted -> {
+                val box = evaluation.face.boundingBox
+                val offsetX = (((box.exactCenterX() / uprightMirrored.width.toFloat()) - 0.5f) * 2f)
+                    .coerceIn(-1f, 1f)
+                val offsetY = (((box.exactCenterY() / uprightMirrored.height.toFloat()) - 0.5f) * 2f)
+                    .coerceIn(-1f, 1f)
+
                 val aligned112 = faceAligner.align(uprightMirrored, evaluation.face)
                 if (aligned112 == null) {
                     if (!adminPaused) {
@@ -391,6 +418,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                             totalMs = totalMs,
                             faceWidthRatio = evaluation.faceWidthRatio,
                             headYawDegrees = evaluation.headYawDegrees,
+                            faceOffsetX = 0f,
+                            faceOffsetY = 0f,
                             topMatchName = null,
                             matchScore = 0f,
                             matchMargin = 0f,
@@ -413,6 +442,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                             totalMs = totalMs,
                             faceWidthRatio = evaluation.faceWidthRatio,
                             headYawDegrees = evaluation.headYawDegrees,
+                            faceOffsetX = 0f,
+                            faceOffsetY = 0f,
                             greetingEvent = GreetingEvent.Idle,
                             statusLabel = "Admin paused · $frameSizeLabel · $delegateLabel",
                             isFaceDetected = true
@@ -436,13 +467,14 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                 val teachers = enrolledTeachersRef.get()
                 val matchResult = vectorMatcher.match(validEmbedding, teachers)
 
-                // Skip GenderEngine on teacher matches (>= 0.42f) to save per-frame latency.
+                // Skip GenderEngine on teacher matches above the medium threshold to save latency.
+                val skipGenderThreshold = (_uiState.value.settings.matchThreshold - 0.13f).coerceAtLeast(0.30f)
                 var genderResult: GenderResult? = null
                 var genderMs = 0L
-                if (matchResult.bestTeacher == null || matchResult.bestScore < TEACHER_MATCH_CUTOFF) {
+                if (matchResult.bestTeacher == null || matchResult.bestScore < skipGenderThreshold) {
                     val genderCrop96 = faceAligner.extractGenderCrop96(
                         uprightMirrored,
-                        evaluation.face.boundingBox
+                        box
                     )
                     synchronized(engineLock) {
                         val gender = ensureEnginesInitialized()?.second
@@ -486,6 +518,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                         totalMs = totalMs,
                         faceWidthRatio = evaluation.faceWidthRatio,
                         headYawDegrees = evaluation.headYawDegrees,
+                        faceOffsetX = offsetX,
+                        faceOffsetY = offsetY,
                         topMatchName = matchResult.bestTeacher?.displayName,
                         matchScore = matchResult.bestScore,
                         matchMargin = matchResult.marginOverSecondBest,
@@ -510,7 +544,11 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                 val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000L
                 val reasonLabel = when (evaluation.reason) {
                     DropReason.YAW_TOO_LARGE -> "Dropped: Yaw > 30°"
-                    DropReason.FACE_TOO_SMALL -> "Dropped: Width < 0.12"
+                    DropReason.FACE_TOO_SMALL -> String.format(
+                        Locale.US,
+                        "Dropped: Width < %.2f",
+                        faceDetectorGate.minFaceWidthRatio
+                    )
                 }
                 _uiState.update {
                     it.copy(
@@ -521,6 +559,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                         totalMs = totalMs,
                         faceWidthRatio = evaluation.faceWidthRatio,
                         headYawDegrees = evaluation.headYawDegrees,
+                        faceOffsetX = 0f,
+                        faceOffsetY = 0f,
                         topMatchName = null,
                         matchScore = 0f,
                         matchMargin = 0f,
@@ -551,6 +591,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                         totalMs = totalMs,
                         faceWidthRatio = 0f,
                         headYawDegrees = 0f,
+                        faceOffsetX = 0f,
+                        faceOffsetY = 0f,
                         topMatchName = null,
                         matchScore = 0f,
                         matchMargin = 0f,
@@ -623,7 +665,6 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     private companion object {
         const val LOG_TAG = "LumoPipeline"
         const val PREVIEW_THROTTLE_MS = 150L
-        const val TEACHER_MATCH_CUTOFF = 0.42f
         const val GREET_HOLD_MS = 3_500L
         const val LIVE_CAPTURE_TIMEOUT_MS = 1_500L
     }

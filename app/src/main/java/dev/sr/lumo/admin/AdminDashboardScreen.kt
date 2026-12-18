@@ -55,6 +55,7 @@ import dev.sr.lumo.data.AppSettings
 import dev.sr.lumo.data.EnrollmentDraft
 import dev.sr.lumo.data.TeacherProfile
 import java.io.File
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private val AdminBg = Color(0xFF060910)
@@ -71,6 +72,8 @@ fun AdminDashboardScreen(
     onDismissStatus: () -> Unit,
     onTeacherCooldownChange: (Int) -> Unit,
     onGuestCooldownChange: (Int) -> Unit,
+    onMatchThresholdChange: (Float) -> Unit,
+    onMinFaceWidthRatioChange: (Float) -> Unit,
     onShowDebugHudChange: (Boolean) -> Unit,
     onExportZip: (Uri) -> Unit,
     onImportZip: (Uri) -> Unit,
@@ -187,6 +190,8 @@ fun AdminDashboardScreen(
                         isBusy = isBusy,
                         onTeacherCooldownChange = onTeacherCooldownChange,
                         onGuestCooldownChange = onGuestCooldownChange,
+                        onMatchThresholdChange = onMatchThresholdChange,
+                        onMinFaceWidthRatioChange = onMinFaceWidthRatioChange,
                         onShowDebugHudChange = onShowDebugHudChange,
                         onExportClick = { exportLauncher.launch("lumo_backup.zip") },
                         onImportClick = {
@@ -294,6 +299,8 @@ private fun SettingsCard(
     isBusy: Boolean,
     onTeacherCooldownChange: (Int) -> Unit,
     onGuestCooldownChange: (Int) -> Unit,
+    onMatchThresholdChange: (Float) -> Unit,
+    onMinFaceWidthRatioChange: (Float) -> Unit,
     onShowDebugHudChange: (Boolean) -> Unit,
     onExportClick: () -> Unit,
     onImportClick: () -> Unit
@@ -346,6 +353,62 @@ private fun SettingsCard(
                     value = settings.guestCooldownSec.toFloat(),
                     onValueChange = { onGuestCooldownChange(it.roundToInt()) },
                     valueRange = 2f..30f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = AccentCyan,
+                        activeTrackColor = AccentCyan
+                    )
+                )
+            }
+
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Match Strictness", fontSize = 13.sp, color = Color(0xFFE2E8F0))
+                    Text(
+                        String.format(Locale.US, "%.2f", settings.matchThreshold),
+                        fontSize = 13.sp,
+                        color = AccentCyan
+                    )
+                }
+                Text(
+                    text = "Lower = easier match, Higher = stricter",
+                    fontSize = 11.sp,
+                    color = Color(0xFF94A3B8)
+                )
+                Slider(
+                    value = settings.matchThreshold,
+                    onValueChange = onMatchThresholdChange,
+                    valueRange = 0.35f..0.75f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = AccentCyan,
+                        activeTrackColor = AccentCyan
+                    )
+                )
+            }
+
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Min Face Size / Distance", fontSize = 13.sp, color = Color(0xFFE2E8F0))
+                    Text(
+                        String.format(Locale.US, "%.2f", settings.minFaceWidthRatio),
+                        fontSize = 13.sp,
+                        color = AccentCyan
+                    )
+                }
+                Text(
+                    text = "Lower = farther away, Higher = closer",
+                    fontSize = 11.sp,
+                    color = Color(0xFF94A3B8)
+                )
+                Slider(
+                    value = settings.minFaceWidthRatio,
+                    onValueChange = onMinFaceWidthRatioChange,
+                    valueRange = 0.08f..0.28f,
                     colors = SliderDefaults.colors(
                         thumbColor = AccentCyan,
                         activeTrackColor = AccentCyan

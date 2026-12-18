@@ -10,16 +10,23 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Plays pre-baked WAV greetings via [SoundPool] for sub-5ms playback and bakes
@@ -87,6 +94,7 @@ class InstantAudioPlayer(context: Context) {
     }
 
     private suspend fun initializeGenerics() {
+        ensureChimeWav()
         loadExistingWavs()
         if (isReleased) return
 
@@ -161,13 +169,86 @@ class InstantAudioPlayer(context: Context) {
             soundPool.unload(sampleId)
         }
         soundIds.clear()
+        ensureChimeWav()
         loadExistingWavs()
     }
 
     fun play(audioKey: String) {
         if (isReleased) return
-        val soundId = soundIds[audioKey] ?: return
-        soundPool.play(soundId, 1f, 1f, 1, 0, 1f)
+        val voiceSoundId = soundIds[audioKey] ?: return
+        val chimeId = soundIds[CHIME_KEY]
+        if (chimeId != null) {
+            soundPool.play(chimeId, 0.45f, 0.45f, 1, 0, 1f)
+            scope.launch {
+                delay(CHIME_DELAY_MS)
+                if (!isReleased) {
+                    soundPool.play(voiceSoundId, 1f, 1f, 1, 0, 1f)
+                }
+            }
+        } else {
+            soundPool.play(voiceSoundId, 1f, 1f, 1, 0, 1f)
+        }
+    }
+
+    private fun ensureChimeWav() {
+        val chimeFile = File(audioDir, "$CHIME_KEY.wav")
+        if (chimeFile.exists() && chimeFile.length() > WAV_HEADER_BYTES) return
+
+        val sampleRate = 22050
+        val note1Samples = (sampleRate * 65) / 1000
+        val note2Samples = (sampleRate * 75) / 1000
+        val totalSamples = note1Samples + note2Samples
+        val pcmBytes = totalSamples * 2
+
+        val buffer = ByteBuffer.allocate(WAV_HEADER_BYTES.toInt() + pcmBytes)
+            .order(ByteOrder.LITTLE_ENDIAN)
+
+        // Standard 44-byte RIFF/WAVE PCM mono 16-bit header
+        buffer.put("RIFF".toByteArray(Charsets.US_ASCII))
+        buffer.putInt(36 + pcmBytes)
+        buffer.put("WAVE".toByteArray(Charsets.US_ASCII))
+        buffer.put("fmt ".toByteArray(Charsets.US_ASCII))
+        buffer.putInt(16) // PCM subchunk size
+        buffer.putShort(1) // PCM audio format
+        buffer.putShort(1) // Mono
+        buffer.putInt(sampleRate)
+        buffer.putInt(sampleRate * 2) // Byte rate
+        buffer.putShort(2) // Block align
+        buffer.putShort(16) // Bits per sample
+        buffer.put("data".toByteArray(Charsets.US_ASCII))
+        buffer.putInt(pcmBytes)
+
+        fun writeNoteSamples(freqHz: Double, count: Int) {
+            val attackSamples = (sampleRate * 0.008).roundToInt().coerceAtLeast(1)
+            val decaySamples = (sampleRate * 0.014).roundToInt().coerceAtLeast(1)
+            val peakAmplitude = 0.42 * Short.MAX_VALUE
+            for (i in 0 until count) {
+                val attackEnv = if (i < attackSamples) {
+                    0.5 * (1.0 - cos(PI * i / attackSamples))
+                } else {
+                    1.0
+                }
+                val fromEnd = count - 1 - i
+                val decayEnv = if (fromEnd < decaySamples) {
+                    0.5 * (1.0 - cos(PI * fromEnd / decaySamples))
+                } else {
+                    1.0
+                }
+                val env = attackEnv * decayEnv
+                val sample = (sin(2.0 * PI * freqHz * i / sampleRate) * peakAmplitude * env)
+                    .roundToInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    .toShort()
+                buffer.putShort(sample)
+            }
+        }
+
+        writeNoteSamples(freqHz = 659.0, count = note1Samples)
+        writeNoteSamples(freqHz = 880.0, count = note2Samples)
+
+        runCatching {
+            chimeFile.writeBytes(buffer.array())
+        }
     }
 
     fun release() {
@@ -294,6 +375,8 @@ class InstantAudioPlayer(context: Context) {
     companion object {
         private const val WAV_HEADER_BYTES = 44L
         private const val SYNTHESIS_TIMEOUT_MS = 10_000L
+        private const val CHIME_KEY = "chime"
+        private const val CHIME_DELAY_MS = 110L
 
         private val GENERIC_PHRASES = listOf(
             "morning_sir" to "Good morning, Sir!",
