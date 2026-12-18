@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -21,6 +22,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -76,6 +80,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.sr.lumo.domain.GreetingEvent
 import dev.sr.lumo.ui.theme.LumoTheme
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -83,6 +88,7 @@ import java.util.Locale
 private val LumoBackground = Color(0xFF060910)
 private val EyeCyan = Color(0xFF5CE1E6)
 private val EyeCyanActive = Color(0xFF8FF5F8)
+private val EyeTeacherGreen = Color(0xFF4ADE80)
 private val HudSurface = Color(0xCC0E1420)
 private val HudBorder = Color(0x405CE1E6)
 
@@ -188,8 +194,29 @@ fun BotContent(
     ) {
         BotEyes(
             isFaceDetected = uiState.isFaceDetected,
+            greetingEvent = uiState.greetingEvent,
             modifier = Modifier.align(Alignment.Center)
         )
+
+        val greetEvent = uiState.greetingEvent as? GreetingEvent.Greet
+        AnimatedVisibility(
+            visible = greetEvent != null,
+            enter = fadeIn(tween(220)) + slideInVertically(tween(240)) { it / 3 },
+            exit = fadeOut(tween(220)),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(top = 224.dp, start = 24.dp, end = 24.dp)
+        ) {
+            greetEvent?.let { greet ->
+                Text(
+                    text = greet.displayText,
+                    color = if (greet.isTeacher) EyeTeacherGreen else EyeCyanActive,
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
 
         if (hasCameraPermission) {
             DebugHud(
@@ -216,8 +243,13 @@ fun BotContent(
 @Composable
 private fun BotEyes(
     isFaceDetected: Boolean,
+    greetingEvent: GreetingEvent,
     modifier: Modifier = Modifier
 ) {
+    val isGreeting = greetingEvent is GreetingEvent.Greet
+    val isTeacherGreet = (greetingEvent as? GreetingEvent.Greet)?.isTeacher == true
+    val isVerifying = greetingEvent is GreetingEvent.Verifying
+
     val blinkScaleY = remember { Animatable(1f) }
     val infiniteTransition = rememberInfiniteTransition(label = "BotEyeIdle")
 
@@ -242,18 +274,36 @@ private fun BotEyes(
     )
 
     val eyeColor by animateColorAsState(
-        targetValue = if (isFaceDetected) EyeCyanActive else EyeCyan,
+        targetValue = when {
+            isTeacherGreet -> EyeTeacherGreen
+            isGreeting || isVerifying || isFaceDetected -> EyeCyanActive
+            else -> EyeCyan
+        },
         animationSpec = tween(durationMillis = 250),
         label = "EyeColor"
     )
 
     val focusScale by animateFloatAsState(
-        targetValue = if (isFaceDetected) 1.07f else 1f,
+        targetValue = when {
+            isGreeting -> 1.12f
+            isFaceDetected -> 1.07f
+            else -> 1f
+        },
         animationSpec = tween(durationMillis = 250),
         label = "FocusScale"
     )
 
-    LaunchedEffect(Unit) {
+    val squintProgress by animateFloatAsState(
+        targetValue = if (isGreeting) 1f else 0f,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "GreetSquint"
+    )
+
+    LaunchedEffect(isGreeting) {
+        if (isGreeting) {
+            blinkScaleY.snapTo(1f)
+            return@LaunchedEffect
+        }
         var blinkCount = 0
         while (true) {
             delay(3200L)
@@ -271,7 +321,7 @@ private fun BotEyes(
         }
     }
 
-    val gazeOffsetX = if (isFaceDetected) 0f else idleGazeX
+    val gazeOffsetX = if (isFaceDetected || isGreeting) 0f else idleGazeX
 
     Canvas(
         modifier = modifier
@@ -287,12 +337,18 @@ private fun BotEyes(
         val leftCenterX = size.width * 0.28f + gazeOffsetX
         val rightCenterX = size.width * 0.72f + gazeOffsetX
 
+        val glowAlpha = when {
+            isGreeting -> 0.62f
+            isFaceDetected -> 0.45f
+            else -> idleGlowAlpha
+        }
+
         listOf(leftCenterX, rightCenterX).forEach { cx ->
-            val glowRadius = eyeWidth * 1.1f
+            val glowRadius = eyeWidth * if (isGreeting) 1.28f else 1.1f
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        eyeColor.copy(alpha = if (isFaceDetected) 0.45f else idleGlowAlpha),
+                        eyeColor.copy(alpha = glowAlpha),
                         Color.Transparent
                     ),
                     center = Offset(cx, centerY),
@@ -308,6 +364,16 @@ private fun BotEyes(
                 size = Size(eyeWidth, eyeHeight),
                 cornerRadius = corner
             )
+
+            if (squintProgress > 0.01f) {
+                val cutoutRadius = eyeWidth * 0.72f
+                val cutoutOffsetY = centerY + eyeHeight * 0.56f + cutoutRadius * (1f - squintProgress)
+                drawCircle(
+                    color = LumoBackground,
+                    radius = cutoutRadius,
+                    center = Offset(cx, cutoutOffsetY)
+                )
+            }
         }
     }
 }
