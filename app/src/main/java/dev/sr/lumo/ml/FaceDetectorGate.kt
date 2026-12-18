@@ -40,6 +40,19 @@ class FaceDetectorGate {
         }
     }
 
+    fun detectLargestFace(bitmap: Bitmap): Face? {
+        if (bitmap.width <= 0 || bitmap.height <= 0) return null
+        val inputImage = InputImage.fromBitmap(bitmap, 0)
+        return try {
+            val faces = Tasks.await(detector.process(inputImage))
+            faces.maxByOrNull { face ->
+                face.boundingBox.width().toLong() * face.boundingBox.height().toLong()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun evaluateFaces(faces: List<Face>, uprightWidth: Int): GateEvaluation {
         if (faces.isEmpty() || uprightWidth <= 0) {
             return GateEvaluation.NoFace

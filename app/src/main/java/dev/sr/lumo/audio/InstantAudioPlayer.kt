@@ -16,8 +16,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Plays pre-baked WAV greetings via [SoundPool] for sub-5ms playback and bakes
@@ -43,6 +45,7 @@ class InstantAudioPlayer(context: Context) {
     private val pendingUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val bakeMutex = Mutex()
     private val ttsReady = CompletableDeferred<Boolean>()
+    private val didSilentWarmup = AtomicBoolean(false)
 
     @Volatile
     private var ttsInstance: TextToSpeech? = null
@@ -73,6 +76,11 @@ class InstantAudioPlayer(context: Context) {
     }
 
     init {
+        soundPool.setOnLoadCompleteListener { pool, sampleId, status ->
+            if (status == 0 && !isReleased && didSilentWarmup.compareAndSet(false, true)) {
+                pool.play(sampleId, 0f, 0f, 0, 0, 1f)
+            }
+        }
         scope.launch {
             initializeGenerics()
         }
@@ -82,7 +90,12 @@ class InstantAudioPlayer(context: Context) {
         loadExistingWavs()
         if (isReleased) return
 
-        val missingGenerics = GENERIC_PHRASES.filter { (key, _) ->
+        val currentSlot = currentTimeSlot()
+        val orderedPhrases = GENERIC_PHRASES.sortedBy { (key, _) ->
+            if (key.startsWith("${currentSlot}_")) 0 else 1
+        }
+
+        val missingGenerics = orderedPhrases.filter { (key, _) ->
             val file = File(audioDir, "$key.wav")
             !file.exists() || file.length() <= WAV_HEADER_BYTES
         }
@@ -108,9 +121,47 @@ class InstantAudioPlayer(context: Context) {
             )
             for ((key, phrase) in entries) {
                 if (isReleased) break
-                synthesizeAndLoad(key, phrase)
+                synthesizeAndLoad(key, phrase, overwrite = true)
             }
         }
+    }
+
+    fun speakPreview(spokenName: String) {
+        if (isReleased) return
+        val cleanName = spokenName.trim().ifEmpty { "Teacher" }
+        scope.launch {
+            val tts = ensureTts() ?: return@launch
+            val greeting = when (currentTimeSlot()) {
+                "morning" -> "Good morning, $cleanName!"
+                "afternoon" -> "Good afternoon, $cleanName!"
+                else -> "Good evening, $cleanName!"
+            }
+            tts.speak(greeting, TextToSpeech.QUEUE_FLUSH, null, "preview_${System.nanoTime()}")
+        }
+    }
+
+    fun removeTeacherAudio(teacherId: String) {
+        for (slot in listOf("morning", "afternoon", "evening")) {
+            val key = "${slot}_$teacherId"
+            soundIds.remove(key)?.let { sampleId ->
+                if (!isReleased) {
+                    soundPool.unload(sampleId)
+                }
+            }
+            val file = File(audioDir, "$key.wav")
+            if (file.exists()) {
+                file.delete()
+            }
+        }
+    }
+
+    fun reloadAllAudio() {
+        if (isReleased) return
+        soundIds.values.forEach { sampleId ->
+            soundPool.unload(sampleId)
+        }
+        soundIds.clear()
+        loadExistingWavs()
     }
 
     fun play(audioKey: String) {
@@ -152,16 +203,24 @@ class InstantAudioPlayer(context: Context) {
         }
     }
 
-    private suspend fun synthesizeAndLoad(key: String, phrase: String): File? {
+    private suspend fun synthesizeAndLoad(
+        key: String,
+        phrase: String,
+        overwrite: Boolean = false
+    ): File? {
         return bakeMutex.withLock {
             if (isReleased) return@withLock null
             val outFile = File(audioDir, "$key.wav")
-            if (outFile.exists() && outFile.length() > WAV_HEADER_BYTES) {
+            if (!overwrite && outFile.exists() && outFile.length() > WAV_HEADER_BYTES) {
                 if (!soundIds.containsKey(key)) {
                     val id = soundPool.load(outFile.absolutePath, 1)
                     if (id != 0) soundIds[key] = id
                 }
                 return@withLock outFile
+            }
+            if (overwrite) {
+                soundIds.remove(key)?.let { soundPool.unload(it) }
+                if (outFile.exists()) outFile.delete()
             }
 
             val tts = ensureTts() ?: return@withLock null
@@ -221,6 +280,15 @@ class InstantAudioPlayer(context: Context) {
         }
 
         return if (ttsReady.await()) ttsInstance else null
+    }
+
+    private fun currentTimeSlot(): String {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        return when {
+            hour < 12 -> "morning"
+            hour <= 16 -> "afternoon"
+            else -> "evening"
+        }
     }
 
     companion object {

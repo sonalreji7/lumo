@@ -2,6 +2,7 @@ package dev.sr.lumo.ui
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageProxy
@@ -11,7 +12,13 @@ import androidx.lifecycle.viewModelScope
 import dev.sr.lumo.audio.InstantAudioPlayer
 import dev.sr.lumo.camera.CameraController
 import dev.sr.lumo.camera.FaceAligner
+import dev.sr.lumo.data.AppSettings
+import dev.sr.lumo.data.BackupManager
+import dev.sr.lumo.data.EnrollmentDraft
+import dev.sr.lumo.data.SettingsStore
+import dev.sr.lumo.data.TeacherEnrollmentManager
 import dev.sr.lumo.data.TeacherProfile
+import dev.sr.lumo.data.TeacherRepository
 import dev.sr.lumo.domain.GreetingDecisionEngine
 import dev.sr.lumo.domain.GreetingEvent
 import dev.sr.lumo.ml.FaceDetectorGate
@@ -21,6 +28,7 @@ import dev.sr.lumo.ml.GenderEngine
 import dev.sr.lumo.ml.GenderResult
 import dev.sr.lumo.ml.MobileFaceNetEngine
 import dev.sr.lumo.ml.VectorMatcher
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -29,6 +37,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 data class BotUiState(
@@ -46,8 +56,12 @@ data class BotUiState(
     val genderConfidence: Float = 0f,
     val age: Int = 0,
     val enrolledCount: Int = 0,
-    val hasLiveEmbedding: Boolean = false,
     val greetingEvent: GreetingEvent = GreetingEvent.Idle,
+    val settings: AppSettings = AppSettings(),
+    val teachers: List<TeacherProfile> = emptyList(),
+    val isAdminOpen: Boolean = false,
+    val isAdminBusy: Boolean = false,
+    val adminStatusMessage: String? = null,
     val statusLabel: String = "Scanning",
     val isFaceDetected: Boolean = false,
     val cameraError: String? = null
@@ -55,12 +69,25 @@ data class BotUiState(
 
 class BotViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val cameraController = CameraController(application.applicationContext)
+    private val appContext = application.applicationContext
+    private val settingsStore = SettingsStore(appContext)
+    private val teacherRepository = TeacherRepository(appContext)
+    private val cameraController = CameraController(appContext)
     private val faceDetectorGate = FaceDetectorGate()
     private val faceAligner = FaceAligner()
     private val vectorMatcher = VectorMatcher()
     private val greetingDecisionEngine = GreetingDecisionEngine()
-    private val audioPlayer = InstantAudioPlayer(application.applicationContext)
+    private val audioPlayer = InstantAudioPlayer(appContext)
+    private val enrollmentManager = TeacherEnrollmentManager(
+        context = appContext,
+        teacherRepository = teacherRepository,
+        audioPlayer = audioPlayer
+    )
+    private val backupManager = BackupManager(
+        context = appContext,
+        teacherRepository = teacherRepository,
+        audioPlayer = audioPlayer
+    )
 
     private var mobileFaceNetEngine: MobileFaceNetEngine? = null
     private var genderEngine: GenderEngine? = null
@@ -70,7 +97,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var isReleased = false
 
-    private val latestEmbeddingRef = AtomicReference<FloatArray?>(null)
+    private val isAdminPanelOpen = AtomicBoolean(false)
+    private val pendingLiveCaptureRef = AtomicReference<CompletableDeferred<Bitmap?>?>(null)
     private val enrolledTeachersRef = AtomicReference<List<TeacherProfile>>(emptyList())
     @Volatile
     private var lastPreviewUpdateMs = 0L
@@ -80,6 +108,33 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(BotUiState())
     val uiState: StateFlow<BotUiState> = _uiState.asStateFlow()
+
+    init {
+        val initialSettings = settingsStore.getSettings()
+        synchronized(decisionLock) {
+            greetingDecisionEngine.updateCooldowns(
+                teacherMs = initialSettings.teacherCooldownSec * 1000L,
+                guestMs = initialSettings.guestCooldownSec * 1000L
+            )
+        }
+        _uiState.update { it.copy(settings = initialSettings) }
+
+        viewModelScope.launch {
+            teacherRepository.teachers.collect { list ->
+                enrolledTeachersRef.set(list)
+                _uiState.update { state ->
+                    state.copy(
+                        teachers = list,
+                        enrolledCount = list.size
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            teacherRepository.loadAll()
+        }
+    }
 
     fun startCamera(lifecycleOwner: LifecycleOwner) {
         _uiState.update { it.copy(cameraError = null) }
@@ -101,65 +156,174 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         cameraController.stop()
     }
 
-    fun snapTestMe() {
-        val embedding = latestEmbeddingRef.get() ?: return
-        val embeddingList = embedding.toList()
-        val updated = enrolledTeachersRef.updateAndGet { current ->
-            val existing = current.firstOrNull { it.id == TEST_USER_ID }
-            if (existing == null) {
-                current + TeacherProfile(
-                    id = TEST_USER_ID,
-                    displayName = "Test User",
-                    spokenName = "Test User",
-                    thumbnailPath = "",
-                    embeddings = listOf(embeddingList)
-                )
-            } else {
-                current.map { teacher ->
-                    if (teacher.id == TEST_USER_ID) {
-                        teacher.copy(embeddings = teacher.embeddings + listOf(embeddingList))
-                    } else {
-                        teacher
-                    }
-                }
+    fun setAdminPanelOpen(open: Boolean) {
+        isAdminPanelOpen.set(open)
+        if (open) {
+            greetHoldJob?.cancel()
+            greetHoldUntilMs = 0L
+            synchronized(decisionLock) {
+                greetingDecisionEngine.onNoFace()
             }
-        }
-        synchronized(decisionLock) {
-            greetingDecisionEngine.resetTeacherCooldown(TEST_USER_ID)
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            audioPlayer.bakeAndLoadTeacher(TEST_USER_ID, "Test User")
-        }
-        val matchResult = vectorMatcher.match(embedding, updated)
-        _uiState.update {
-            it.copy(
-                enrolledCount = updated.size,
-                topMatchName = matchResult.bestTeacher?.displayName,
-                matchScore = matchResult.bestScore,
-                matchMargin = matchResult.marginOverSecondBest
-            )
+            _uiState.update {
+                it.copy(
+                    isAdminOpen = true,
+                    greetingEvent = GreetingEvent.Idle,
+                    adminStatusMessage = null
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    isAdminOpen = false,
+                    adminStatusMessage = null
+                )
+            }
         }
     }
 
-    fun clearEnrolled() {
-        enrolledTeachersRef.set(emptyList())
+    fun updateTeacherCooldownSec(seconds: Int) {
+        val updated = settingsStore.setTeacherCooldownSec(seconds)
         synchronized(decisionLock) {
-            greetingDecisionEngine.resetAllCooldowns()
-        }
-        _uiState.update {
-            it.copy(
-                enrolledCount = 0,
-                topMatchName = null,
-                matchScore = 0f,
-                matchMargin = 0f
+            greetingDecisionEngine.updateCooldowns(
+                teacherMs = updated.teacherCooldownSec * 1000L,
+                guestMs = updated.guestCooldownSec * 1000L
             )
         }
+        _uiState.update { it.copy(settings = updated) }
+    }
+
+    fun updateGuestCooldownSec(seconds: Int) {
+        val updated = settingsStore.setGuestCooldownSec(seconds)
+        synchronized(decisionLock) {
+            greetingDecisionEngine.updateCooldowns(
+                teacherMs = updated.teacherCooldownSec * 1000L,
+                guestMs = updated.guestCooldownSec * 1000L
+            )
+        }
+        _uiState.update { it.copy(settings = updated) }
+    }
+
+    fun updateShowDebugHud(show: Boolean) {
+        val updated = settingsStore.setShowDebugHud(show)
+        _uiState.update { it.copy(settings = updated) }
+    }
+
+    fun speakVoicePreview(spokenName: String) {
+        audioPlayer.speakPreview(spokenName)
+    }
+
+    suspend fun processSelectedPhotos(uris: List<Uri>): EnrollmentDraft {
+        return enrollmentManager.processPhotos(uris)
+    }
+
+    suspend fun captureAndProcessLiveFrame(): EnrollmentDraft? {
+        val liveBitmap = captureNextLiveFrame() ?: return null
+        return enrollmentManager.processLiveBitmap(liveBitmap)
+    }
+
+    fun saveTeacher(
+        existingTeacher: TeacherProfile?,
+        displayName: String,
+        spokenName: String,
+        newEmbeddings: List<List<Float>>,
+        thumbnailBitmap: Bitmap?,
+        onComplete: () -> Unit
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAdminBusy = true, adminStatusMessage = null) }
+            val saved = enrollmentManager.saveTeacher(
+                existingTeacher = existingTeacher,
+                displayName = displayName,
+                spokenName = spokenName,
+                newEmbeddings = newEmbeddings,
+                thumbnailBitmap = thumbnailBitmap
+            )
+            synchronized(decisionLock) {
+                greetingDecisionEngine.resetTeacherCooldown(saved.id)
+            }
+            _uiState.update {
+                it.copy(
+                    isAdminBusy = false,
+                    adminStatusMessage = "Saved ${saved.displayName} (${saved.embeddings.size} vectors)."
+                )
+            }
+            onComplete()
+        }
+    }
+
+    fun boostTeacherWithLiveFrame(teacher: TeacherProfile) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAdminBusy = true, adminStatusMessage = null) }
+            val liveBitmap = captureNextLiveFrame()
+            val message = if (liveBitmap == null) {
+                "Live camera frame unavailable."
+            } else {
+                val boosted = enrollmentManager.boostTeacherWithLiveBitmap(teacher, liveBitmap)
+                if (boosted) {
+                    synchronized(decisionLock) {
+                        greetingDecisionEngine.resetTeacherCooldown(teacher.id)
+                    }
+                    "Boosted ${teacher.displayName} with a live camera vector."
+                } else {
+                    "No clear face (>= 80px) detected in live frame."
+                }
+            }
+            _uiState.update { it.copy(isAdminBusy = false, adminStatusMessage = message) }
+        }
+    }
+
+    fun deleteTeacher(teacher: TeacherProfile) {
+        viewModelScope.launch(Dispatchers.IO) {
+            enrollmentManager.deleteTeacher(teacher.id)
+            synchronized(decisionLock) {
+                greetingDecisionEngine.resetTeacherCooldown(teacher.id)
+            }
+            _uiState.update {
+                it.copy(adminStatusMessage = "Deleted ${teacher.displayName}.")
+            }
+        }
+    }
+
+    fun exportBackup(destUri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAdminBusy = true, adminStatusMessage = null) }
+            val result = backupManager.exportToZip(destUri)
+            val msg = result.fold(
+                onSuccess = { count -> "Exported $count files to backup ZIP." },
+                onFailure = { err -> "Export failed: ${err.localizedMessage ?: "Unknown error"}" }
+            )
+            _uiState.update { it.copy(isAdminBusy = false, adminStatusMessage = msg) }
+        }
+    }
+
+    fun importBackup(sourceUri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAdminBusy = true, adminStatusMessage = null) }
+            val result = backupManager.importFromZip(sourceUri)
+            synchronized(decisionLock) {
+                greetingDecisionEngine.resetCooldowns()
+            }
+            val msg = result.fold(
+                onSuccess = { count -> "Imported $count files from backup ZIP." },
+                onFailure = { err -> "Import failed: ${err.localizedMessage ?: "Unknown error"}" }
+            )
+            _uiState.update { it.copy(isAdminBusy = false, adminStatusMessage = msg) }
+        }
+    }
+
+    fun clearAdminStatus() {
+        _uiState.update { it.copy(adminStatusMessage = null) }
+    }
+
+    private suspend fun captureNextLiveFrame(): Bitmap? {
+        val deferred = CompletableDeferred<Bitmap?>()
+        pendingLiveCaptureRef.getAndSet(deferred)?.complete(null)
+        return withTimeoutOrNull(LIVE_CAPTURE_TIMEOUT_MS) { deferred.await() }
     }
 
     private fun ensureEnginesInitialized(): Pair<MobileFaceNetEngine, GenderEngine>? {
         if (isReleased) return null
-        val appContext = getApplication<Application>().applicationContext
-        val faceNet = mobileFaceNetEngine ?: MobileFaceNetEngine(appContext).also {
+        val faceNet = mobileFaceNetEngine ?: MobileFaceNetEngine(appContext, useGpu = true).also {
             mobileFaceNetEngine = it
         }
         val gender = genderEngine ?: GenderEngine(appContext).also {
@@ -176,6 +340,10 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
             } ?: return
 
             val uprightMirrored = faceAligner.toUprightMirroredBitmap(imageProxy)
+            pendingLiveCaptureRef.getAndSet(null)?.complete(
+                uprightMirrored.copy(Bitmap.Config.ARGB_8888, false)
+            )
+
             val mlKitStartNs = SystemClock.elapsedRealtimeNanos()
             val evaluation = faceDetectorGate.detect(uprightMirrored)
             val mlKitMs = (SystemClock.elapsedRealtimeNanos() - mlKitStartNs) / 1_000_000L
@@ -201,16 +369,18 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         delegateLabel: String
     ) {
         val frameSizeLabel = "${uprightMirrored.width}x${uprightMirrored.height}"
+        val adminPaused = isAdminPanelOpen.get()
 
         when (evaluation) {
             is GateEvaluation.Accepted -> {
                 val aligned112 = faceAligner.align(uprightMirrored, evaluation.face)
                 if (aligned112 == null) {
-                    latestEmbeddingRef.set(null)
-                    synchronized(decisionLock) {
-                        greetingDecisionEngine.onNoFace()
+                    if (!adminPaused) {
+                        synchronized(decisionLock) {
+                            greetingDecisionEngine.onNoFace()
+                        }
                     }
-                    val activeGreeting = resolveActiveGreeting(GreetingEvent.Idle)
+                    val activeGreeting = if (adminPaused) GreetingEvent.Idle else resolveActiveGreeting(GreetingEvent.Idle)
                     val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000L
                     _uiState.update {
                         it.copy(
@@ -227,10 +397,25 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                             gender = null,
                             genderConfidence = 0f,
                             age = 0,
-                            hasLiveEmbedding = false,
                             greetingEvent = activeGreeting,
                             statusLabel = "Missing landmarks · $frameSizeLabel · $delegateLabel",
                             isFaceDetected = false
+                        )
+                    }
+                    return
+                }
+
+                if (adminPaused) {
+                    val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000L
+                    _uiState.update {
+                        it.copy(
+                            mlKitMs = mlKitMs,
+                            totalMs = totalMs,
+                            faceWidthRatio = evaluation.faceWidthRatio,
+                            headYawDegrees = evaluation.headYawDegrees,
+                            greetingEvent = GreetingEvent.Idle,
+                            statusLabel = "Admin paused · $frameSizeLabel · $delegateLabel",
+                            isFaceDetected = true
                         )
                     }
                     return
@@ -248,8 +433,6 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val validEmbedding = embedding ?: return
-                latestEmbeddingRef.set(validEmbedding)
-
                 val teachers = enrolledTeachersRef.get()
                 val matchResult = vectorMatcher.match(validEmbedding, teachers)
 
@@ -310,7 +493,6 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                         genderConfidence = genderResult?.confidence ?: 0f,
                         age = genderResult?.age ?: 0,
                         enrolledCount = teachers.size,
-                        hasLiveEmbedding = true,
                         greetingEvent = activeGreeting,
                         statusLabel = "$baseStatus · $frameSizeLabel · $delegateLabel",
                         isFaceDetected = true
@@ -319,11 +501,12 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             is GateEvaluation.Dropped -> {
-                latestEmbeddingRef.set(null)
-                synchronized(decisionLock) {
-                    greetingDecisionEngine.onNoFace()
+                if (!adminPaused) {
+                    synchronized(decisionLock) {
+                        greetingDecisionEngine.onNoFace()
+                    }
                 }
-                val activeGreeting = resolveActiveGreeting(GreetingEvent.Idle)
+                val activeGreeting = if (adminPaused) GreetingEvent.Idle else resolveActiveGreeting(GreetingEvent.Idle)
                 val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000L
                 val reasonLabel = when (evaluation.reason) {
                     DropReason.YAW_TOO_LARGE -> "Dropped: Yaw > 30°"
@@ -344,7 +527,6 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                         gender = null,
                         genderConfidence = 0f,
                         age = 0,
-                        hasLiveEmbedding = false,
                         greetingEvent = activeGreeting,
                         statusLabel = "$reasonLabel · $frameSizeLabel · $delegateLabel",
                         isFaceDetected = false
@@ -353,11 +535,12 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             GateEvaluation.NoFace -> {
-                latestEmbeddingRef.set(null)
-                synchronized(decisionLock) {
-                    greetingDecisionEngine.onNoFace()
+                if (!adminPaused) {
+                    synchronized(decisionLock) {
+                        greetingDecisionEngine.onNoFace()
+                    }
                 }
-                val activeGreeting = resolveActiveGreeting(GreetingEvent.Idle)
+                val activeGreeting = if (adminPaused) GreetingEvent.Idle else resolveActiveGreeting(GreetingEvent.Idle)
                 val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000L
                 _uiState.update {
                     it.copy(
@@ -374,7 +557,6 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                         gender = null,
                         genderConfidence = 0f,
                         age = 0,
-                        hasLiveEmbedding = false,
                         greetingEvent = activeGreeting,
                         statusLabel = "No face · $frameSizeLabel · $delegateLabel",
                         isFaceDetected = false
@@ -424,9 +606,11 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         greetHoldJob?.cancel()
+        pendingLiveCaptureRef.getAndSet(null)?.complete(null)
         cameraController.shutdown()
         faceDetectorGate.close()
         audioPlayer.release()
+        enrollmentManager.close()
         synchronized(engineLock) {
             isReleased = true
             mobileFaceNetEngine?.close()
@@ -438,9 +622,9 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val LOG_TAG = "LumoPipeline"
-        const val TEST_USER_ID = "test_user"
         const val PREVIEW_THROTTLE_MS = 150L
         const val TEACHER_MATCH_CUTOFF = 0.42f
         const val GREET_HOLD_MS = 3_500L
+        const val LIVE_CAPTURE_TIMEOUT_MS = 1_500L
     }
 }

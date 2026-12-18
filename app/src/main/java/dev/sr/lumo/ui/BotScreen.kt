@@ -30,10 +30,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -44,11 +46,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -65,10 +71,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -80,6 +89,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.sr.lumo.admin.AdminDashboardScreen
 import dev.sr.lumo.domain.GreetingEvent
 import dev.sr.lumo.ui.theme.LumoTheme
 import kotlinx.coroutines.delay
@@ -108,6 +118,7 @@ fun BotScreen(
         )
     }
     var hasRequestedPermission by remember { mutableStateOf(false) }
+    var showPinDialog by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -153,29 +164,62 @@ fun BotScreen(
         }
     }
 
-    BotContent(
-        uiState = uiState,
-        hasCameraPermission = hasCameraPermission,
-        onRequestPermission = {
-            val activity = context.findActivity()
-            val canShowRationale = activity != null &&
-                ActivityCompat.shouldShowRequestPermissionRationale(
-                    activity,
-                    Manifest.permission.CAMERA
-                )
-            if (hasRequestedPermission && !canShowRationale) {
-                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                    data = Uri.fromParts("package", context.packageName, null)
+    Box(modifier = modifier.fillMaxSize()) {
+        BotContent(
+            uiState = uiState,
+            hasCameraPermission = hasCameraPermission,
+            onRequestPermission = {
+                val activity = context.findActivity()
+                val canShowRationale = activity != null &&
+                    ActivityCompat.shouldShowRequestPermissionRationale(
+                        activity,
+                        Manifest.permission.CAMERA
+                    )
+                if (hasRequestedPermission && !canShowRationale) {
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.fromParts("package", context.packageName, null)
+                    }
+                    context.startActivity(intent)
+                } else {
+                    permissionLauncher.launch(Manifest.permission.CAMERA)
                 }
-                context.startActivity(intent)
-            } else {
-                permissionLauncher.launch(Manifest.permission.CAMERA)
-            }
-        },
-        onSnapTestMe = viewModel::snapTestMe,
-        onClear = viewModel::clearEnrolled,
-        modifier = modifier
-    )
+            },
+            onOpenAdminPin = { showPinDialog = true }
+        )
+
+        if (uiState.isAdminOpen) {
+            AdminDashboardScreen(
+                settings = uiState.settings,
+                teachers = uiState.teachers,
+                isBusy = uiState.isAdminBusy,
+                statusMessage = uiState.adminStatusMessage,
+                onDismissStatus = viewModel::clearAdminStatus,
+                onTeacherCooldownChange = viewModel::updateTeacherCooldownSec,
+                onGuestCooldownChange = viewModel::updateGuestCooldownSec,
+                onShowDebugHudChange = viewModel::updateShowDebugHud,
+                onExportZip = viewModel::exportBackup,
+                onImportZip = viewModel::importBackup,
+                onTestVoice = viewModel::speakVoicePreview,
+                onProcessPhotos = viewModel::processSelectedPhotos,
+                onSnapLiveFrame = viewModel::captureAndProcessLiveFrame,
+                onSaveTeacher = viewModel::saveTeacher,
+                onBoostTeacher = viewModel::boostTeacherWithLiveFrame,
+                onDeleteTeacher = viewModel::deleteTeacher,
+                onClose = { viewModel.setAdminPanelOpen(false) }
+            )
+        }
+
+        if (showPinDialog && !uiState.isAdminOpen) {
+            AdminPinDialog(
+                expectedPin = uiState.settings.adminPin,
+                onDismiss = { showPinDialog = false },
+                onSuccess = {
+                    showPinDialog = false
+                    viewModel.setAdminPanelOpen(true)
+                }
+            )
+        }
+    }
 }
 
 @Composable
@@ -183,8 +227,7 @@ fun BotContent(
     uiState: BotUiState,
     hasCameraPermission: Boolean,
     onRequestPermission: () -> Unit,
-    onSnapTestMe: () -> Unit,
-    onClear: () -> Unit,
+    onOpenAdminPin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -195,7 +238,20 @@ fun BotContent(
         BotEyes(
             isFaceDetected = uiState.isFaceDetected,
             greetingEvent = uiState.greetingEvent,
-            modifier = Modifier.align(Alignment.Center)
+            modifier = Modifier
+                .align(Alignment.Center)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        val releasedEarly = withTimeoutOrNull(3_000L) {
+                            waitForUpOrCancellation()
+                            true
+                        } ?: false
+                        if (!releasedEarly) {
+                            onOpenAdminPin()
+                        }
+                    }
+                }
         )
 
         val greetEvent = uiState.greetingEvent as? GreetingEvent.Greet
@@ -218,17 +274,15 @@ fun BotContent(
             }
         }
 
-        if (hasCameraPermission) {
+        if (hasCameraPermission && uiState.settings.showDebugHud) {
             DebugHud(
                 uiState = uiState,
-                onSnapTestMe = onSnapTestMe,
-                onClear = onClear,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .safeDrawingPadding()
                     .padding(16.dp)
             )
-        } else {
+        } else if (!hasCameraPermission) {
             CameraPermissionOverlay(
                 onRequestPermission = onRequestPermission,
                 modifier = Modifier
@@ -238,6 +292,88 @@ fun BotContent(
             )
         }
     }
+}
+
+@Composable
+private fun AdminPinDialog(
+    expectedPin: String,
+    onDismiss: () -> Unit,
+    onSuccess: () -> Unit
+) {
+    var pinInput by remember { mutableStateOf("") }
+    var isError by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF0E1420),
+        titleContentColor = EyeCyan,
+        textContentColor = Color(0xFFE2E8F0),
+        title = {
+            Text(text = "Admin Access", fontWeight = FontWeight.Bold)
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Enter 4-digit admin PIN:",
+                    fontSize = 13.sp,
+                    color = Color(0xFF94A3B8)
+                )
+                OutlinedTextField(
+                    value = pinInput,
+                    onValueChange = { value ->
+                        if (value.length <= 4 && value.all { it.isDigit() }) {
+                            pinInput = value
+                            isError = false
+                            if (value.length == 4 && value == expectedPin) {
+                                onSuccess()
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    isError = isError,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = EyeCyan,
+                        unfocusedBorderColor = HudBorder,
+                        focusedTextColor = Color(0xFFE2E8F0),
+                        unfocusedTextColor = Color(0xFFE2E8F0),
+                        cursorColor = EyeCyan
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (isError) {
+                    Text(
+                        text = "Incorrect PIN",
+                        color = Color(0xFFFF6B6B),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (pinInput == expectedPin) {
+                        onSuccess()
+                    } else {
+                        isError = true
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = EyeCyan,
+                    contentColor = LumoBackground
+                )
+            ) {
+                Text("Unlock", fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = Color(0xFF94A3B8))
+            }
+        }
+    )
 }
 
 @Composable
@@ -381,8 +517,6 @@ private fun BotEyes(
 @Composable
 private fun DebugHud(
     uiState: BotUiState,
-    onSnapTestMe: () -> Unit,
-    onClear: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val statusColor = when {
@@ -510,52 +644,6 @@ private fun DebugHud(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Button(
-                    onClick = onSnapTestMe,
-                    enabled = uiState.hasLiveEmbedding,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = EyeCyan,
-                        contentColor = LumoBackground,
-                        disabledContainerColor = Color(0x335CE1E6),
-                        disabledContentColor = Color(0xFF64748B)
-                    ),
-                    modifier = Modifier
-                        .weight(1.4f)
-                        .height(32.dp)
-                ) {
-                    Text(
-                        text = "Snap Test Me",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
-                    )
-                }
-                OutlinedButton(
-                    onClick = onClear,
-                    enabled = uiState.enrolledCount > 0,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        if (uiState.enrolledCount > 0) HudBorder else Color(0x22FFFFFF)
-                    ),
-                    modifier = Modifier
-                        .weight(0.9f)
-                        .height(32.dp)
-                ) {
-                    Text(
-                        text = "Clear",
-                        fontSize = 10.sp,
-                        color = if (uiState.enrolledCount > 0) Color(0xFFE2E8F0) else Color(0xFF64748B),
-                        maxLines = 1
-                    )
-                }
-            }
-
             uiState.cameraError?.let { errorMsg ->
                 Text(
                     text = errorMsg,
@@ -656,14 +744,12 @@ private fun BotContentPreview() {
                 gender = "M",
                 genderConfidence = 0.96f,
                 enrolledCount = 1,
-                hasLiveEmbedding = true,
                 statusLabel = "Test User",
                 isFaceDetected = true
             ),
             hasCameraPermission = true,
             onRequestPermission = {},
-            onSnapTestMe = {},
-            onClear = {}
+            onOpenAdminPin = {}
         )
     }
 }

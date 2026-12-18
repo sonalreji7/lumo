@@ -14,7 +14,10 @@ import kotlin.math.sqrt
  * Expects a 112x112 RGB bitmap, normalizes to [-1, 1], and returns an L2-normalized
  * 512-dimensional embedding.
  */
-class MobileFaceNetEngine(context: Context) {
+class MobileFaceNetEngine(
+    context: Context,
+    useGpu: Boolean = true
+) {
 
     private var gpuDelegate: GpuDelegate? = null
     private val interpreter: Interpreter
@@ -29,25 +32,33 @@ class MobileFaceNetEngine(context: Context) {
     init {
         val modelBuffer = FileUtil.loadMappedFile(context, MODEL_PATH)
         var resolvedDelegate = "CPU"
-        interpreter = try {
-            val delegate = GpuDelegate()
-            gpuDelegate = delegate
-            val gpuOptions = Interpreter.Options().apply {
-                addDelegate(delegate)
+        interpreter = if (useGpu) {
+            try {
+                val delegate = GpuDelegate()
+                gpuDelegate = delegate
+                val gpuOptions = Interpreter.Options().apply {
+                    addDelegate(delegate)
+                }
+                Interpreter(modelBuffer, gpuOptions).also {
+                    resolvedDelegate = "GPU"
+                }
+            } catch (_: Throwable) {
+                gpuDelegate?.close()
+                gpuDelegate = null
+                createCpuInterpreter(modelBuffer)
             }
-            Interpreter(modelBuffer, gpuOptions).also {
-                resolvedDelegate = "GPU"
-            }
-        } catch (_: Throwable) {
-            gpuDelegate?.close()
-            gpuDelegate = null
-            val cpuOptions = Interpreter.Options().apply {
-                setNumThreads(4)
-                setUseXNNPACK(true)
-            }
-            Interpreter(modelBuffer, cpuOptions)
+        } else {
+            createCpuInterpreter(modelBuffer)
         }
         delegateType = resolvedDelegate
+    }
+
+    private fun createCpuInterpreter(modelBuffer: ByteBuffer): Interpreter {
+        val cpuOptions = Interpreter.Options().apply {
+            setNumThreads(4)
+            setUseXNNPACK(true)
+        }
+        return Interpreter(modelBuffer, cpuOptions)
     }
 
     fun getEmbedding(aligned112: Bitmap): FloatArray {

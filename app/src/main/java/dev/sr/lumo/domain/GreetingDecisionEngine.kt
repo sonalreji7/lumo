@@ -10,7 +10,9 @@ import java.util.Calendar
  */
 class GreetingDecisionEngine(
     private val timeProvider: () -> Long = { System.currentTimeMillis() },
-    private val hourProvider: () -> Int = { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) }
+    private val hourProvider: () -> Int = { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) },
+    @Volatile private var teacherCooldownMs: Long = DEFAULT_TEACHER_COOLDOWN_MS,
+    @Volatile private var guestCooldownMs: Long = DEFAULT_GUEST_COOLDOWN_MS
 ) {
 
     private val cooldownTimestamps = HashMap<String, Long>()
@@ -20,6 +22,16 @@ class GreetingDecisionEngine(
 
     private var pendingGender: String? = null
     private var pendingGenderFrames = 0
+
+    fun updateCooldowns(teacherMs: Long, guestMs: Long) {
+        teacherCooldownMs = teacherMs.coerceAtLeast(0L)
+        guestCooldownMs = guestMs.coerceAtLeast(0L)
+    }
+
+    fun resetCooldowns() {
+        cooldownTimestamps.clear()
+        onNoFace()
+    }
 
     fun evaluate(
         matchResult: MatchResult,
@@ -49,7 +61,7 @@ class GreetingDecisionEngine(
             }
 
             if (isMediumConfidence) {
-                if (isOnCooldown(teacher.id, TEACHER_COOLDOWN_MS, now)) {
+                if (isOnCooldown(teacher.id, teacherCooldownMs, now)) {
                     resetTeacherBuffer()
                     return GreetingEvent.Idle
                 }
@@ -73,7 +85,7 @@ class GreetingDecisionEngine(
         // 2. Unknown guest branch (bestScore < 0.42f or no teacher match)
         resetTeacherBuffer()
 
-        if (isOnCooldown(GUEST_COOLDOWN_KEY, GUEST_COOLDOWN_MS, now)) {
+        if (isOnCooldown(GUEST_COOLDOWN_KEY, guestCooldownMs, now)) {
             resetGuestBuffer()
             return GreetingEvent.Idle
         }
@@ -126,8 +138,7 @@ class GreetingDecisionEngine(
     }
 
     fun resetAllCooldowns() {
-        cooldownTimestamps.clear()
-        onNoFace()
+        resetCooldowns()
     }
 
     private fun tryGreetTeacher(
@@ -137,7 +148,7 @@ class GreetingDecisionEngine(
         salutation: String,
         now: Long
     ): GreetingEvent {
-        if (isOnCooldown(teacherId, TEACHER_COOLDOWN_MS, now)) {
+        if (isOnCooldown(teacherId, teacherCooldownMs, now)) {
             return GreetingEvent.Idle
         }
         cooldownTimestamps[teacherId] = now
@@ -177,8 +188,8 @@ class GreetingDecisionEngine(
         private const val GENDER_CONFIDENCE_THRESHOLD = 0.85f
 
         private const val REQUIRED_CONSECUTIVE_FRAMES = 2
-        private const val TEACHER_COOLDOWN_MS = 60_000L
-        private const val GUEST_COOLDOWN_MS = 12_000L
+        private const val DEFAULT_TEACHER_COOLDOWN_MS = 10_000L
+        private const val DEFAULT_GUEST_COOLDOWN_MS = 5_000L
         private const val GUEST_COOLDOWN_KEY = "__guest__"
     }
 }
