@@ -1,14 +1,12 @@
 package dev.sr.lumo.ml
 
-import androidx.annotation.OptIn
-import androidx.camera.core.ExperimentalGetImage
-import androidx.camera.core.ImageProxy
+import android.graphics.Bitmap
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
-import java.util.concurrent.Executor
 import kotlin.math.abs
 
 /**
@@ -21,45 +19,24 @@ class FaceDetectorGate {
         .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
         .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
         .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-        .setMinFaceSize(MIN_FACE_WIDTH_RATIO)
+        .setMinFaceSize(DETECTOR_MIN_FACE_SIZE)
+        .enableTracking()
         .build()
 
     private val detector: FaceDetector = FaceDetection.getClient(options)
 
-    @OptIn(ExperimentalGetImage::class)
-    fun detect(
-        imageProxy: ImageProxy,
-        callbackExecutor: Executor,
-        onResult: (GateEvaluation) -> Unit
-    ) {
-        val mediaImage = imageProxy.image
-        if (mediaImage == null) {
-            onResult(GateEvaluation.NoFace)
-            return
+    fun detect(uprightMirrored: Bitmap): GateEvaluation {
+        val uprightWidth = uprightMirrored.width
+        if (uprightWidth <= 0 || uprightMirrored.height <= 0) {
+            return GateEvaluation.NoFace
         }
 
-        val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-        val uprightWidth = if (rotationDegrees == 90 || rotationDegrees == 270) {
-            imageProxy.height
-        } else {
-            imageProxy.width
-        }
-
-        val inputImage = InputImage.fromMediaImage(mediaImage, rotationDegrees)
-
-        try {
-            detector.process(inputImage)
-                .addOnSuccessListener(callbackExecutor) { faces ->
-                    onResult(evaluateFaces(faces, uprightWidth))
-                }
-                .addOnFailureListener(callbackExecutor) {
-                    onResult(GateEvaluation.NoFace)
-                }
-                .addOnCanceledListener(callbackExecutor) {
-                    onResult(GateEvaluation.NoFace)
-                }
+        val inputImage = InputImage.fromBitmap(uprightMirrored, 0)
+        return try {
+            val faces = Tasks.await(detector.process(inputImage))
+            evaluateFaces(faces, uprightWidth)
         } catch (_: Throwable) {
-            onResult(GateEvaluation.NoFace)
+            GateEvaluation.NoFace
         }
     }
 
@@ -122,7 +99,8 @@ class FaceDetectorGate {
     }
 
     companion object {
-        const val MAX_YAW_DEGREES = 22f
-        const val MIN_FACE_WIDTH_RATIO = 0.18f
+        const val MAX_YAW_DEGREES = 30f
+        const val MIN_FACE_WIDTH_RATIO = 0.12f
+        private const val DETECTOR_MIN_FACE_SIZE = 0.14f
     }
 }

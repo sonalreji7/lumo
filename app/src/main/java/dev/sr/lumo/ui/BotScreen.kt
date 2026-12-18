@@ -29,6 +29,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -41,6 +42,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -164,6 +166,8 @@ fun BotScreen(
                 permissionLauncher.launch(Manifest.permission.CAMERA)
             }
         },
+        onSnapTestMe = viewModel::snapTestMe,
+        onClear = viewModel::clearEnrolled,
         modifier = modifier
     )
 }
@@ -173,6 +177,8 @@ fun BotContent(
     uiState: BotUiState,
     hasCameraPermission: Boolean,
     onRequestPermission: () -> Unit,
+    onSnapTestMe: () -> Unit,
+    onClear: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -188,6 +194,8 @@ fun BotContent(
         if (hasCameraPermission) {
             DebugHud(
                 uiState = uiState,
+                onSnapTestMe = onSnapTestMe,
+                onClear = onClear,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .safeDrawingPadding()
@@ -307,6 +315,8 @@ private fun BotEyes(
 @Composable
 private fun DebugHud(
     uiState: BotUiState,
+    onSnapTestMe: () -> Unit,
+    onClear: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val statusColor = when {
@@ -317,7 +327,7 @@ private fun DebugHud(
     }
 
     Surface(
-        modifier = modifier.width(196.dp),
+        modifier = modifier.width(232.dp),
         color = HudSurface,
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, HudBorder)
@@ -384,17 +394,100 @@ private fun DebugHud(
                 verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 HudMetricRow(
-                    label = "Latency",
-                    value = "${uiState.latencyMs} ms"
+                    label = "ML Kit",
+                    value = "${uiState.mlKitMs} ms"
                 )
                 HudMetricRow(
-                    label = "Width",
-                    value = String.format(Locale.US, "%.2f", uiState.faceWidthRatio)
+                    label = "FaceNet",
+                    value = "${uiState.faceNetMs} ms"
                 )
                 HudMetricRow(
-                    label = "Yaw",
-                    value = String.format(Locale.US, "%+.1f°", uiState.headYawDegrees)
+                    label = "Gender",
+                    value = "${uiState.genderMs} ms"
                 )
+                HudMetricRow(
+                    label = "Total",
+                    value = "${uiState.totalMs} ms"
+                )
+                HudMetricRow(
+                    label = "Top Match",
+                    value = uiState.topMatchName ?: "—"
+                )
+                HudMetricRow(
+                    label = "Score",
+                    value = if (uiState.topMatchName != null) {
+                        String.format(Locale.US, "%.3f", uiState.matchScore)
+                    } else {
+                        "—"
+                    }
+                )
+                HudMetricRow(
+                    label = "Margin",
+                    value = if (uiState.topMatchName != null) {
+                        String.format(Locale.US, "%.3f", uiState.matchMargin)
+                    } else {
+                        "—"
+                    }
+                )
+                HudMetricRow(
+                    label = "Gender",
+                    value = if (uiState.gender != null) {
+                        String.format(
+                            Locale.US,
+                            "%s (%.0f%%)",
+                            uiState.gender,
+                            uiState.genderConfidence * 100f
+                        )
+                    } else {
+                        "—"
+                    }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(
+                    onClick = onSnapTestMe,
+                    enabled = uiState.hasLiveEmbedding,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EyeCyan,
+                        contentColor = LumoBackground,
+                        disabledContainerColor = Color(0x335CE1E6),
+                        disabledContentColor = Color(0xFF64748B)
+                    ),
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .height(32.dp)
+                ) {
+                    Text(
+                        text = "Snap Test Me",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+                OutlinedButton(
+                    onClick = onClear,
+                    enabled = uiState.enrolledCount > 0,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (uiState.enrolledCount > 0) HudBorder else Color(0x22FFFFFF)
+                    ),
+                    modifier = Modifier
+                        .weight(0.9f)
+                        .height(32.dp)
+                ) {
+                    Text(
+                        text = "Clear",
+                        fontSize = 10.sp,
+                        color = if (uiState.enrolledCount > 0) Color(0xFFE2E8F0) else Color(0xFF64748B),
+                        maxLines = 1
+                    )
+                }
             }
 
             uiState.cameraError?.let { errorMsg ->
@@ -485,14 +578,26 @@ private fun BotContentPreview() {
     LumoTheme(darkTheme = true, dynamicColor = false) {
         BotContent(
             uiState = BotUiState(
-                latencyMs = 14L,
+                mlKitMs = 8L,
+                faceNetMs = 12L,
+                genderMs = 5L,
+                totalMs = 26L,
                 faceWidthRatio = 0.34f,
                 headYawDegrees = -4.2f,
-                statusLabel = "Aligned",
+                topMatchName = "Test User",
+                matchScore = 0.842f,
+                matchMargin = 0.842f,
+                gender = "M",
+                genderConfidence = 0.96f,
+                enrolledCount = 1,
+                hasLiveEmbedding = true,
+                statusLabel = "Test User",
                 isFaceDetected = true
             ),
             hasCameraPermission = true,
-            onRequestPermission = {}
+            onRequestPermission = {},
+            onSnapTestMe = {},
+            onClear = {}
         )
     }
 }
