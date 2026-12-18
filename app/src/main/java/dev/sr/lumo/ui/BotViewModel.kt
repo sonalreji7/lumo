@@ -22,10 +22,12 @@ import dev.sr.lumo.data.TeacherRepository
 import dev.sr.lumo.domain.GreetingDecisionEngine
 import dev.sr.lumo.domain.GreetingEvent
 import dev.sr.lumo.ml.FaceDetectorGate
+import dev.sr.lumo.ml.FaceDetectorGate.DetectedFaceCandidate
 import dev.sr.lumo.ml.FaceDetectorGate.DropReason
 import dev.sr.lumo.ml.FaceDetectorGate.GateEvaluation
 import dev.sr.lumo.ml.GenderEngine
 import dev.sr.lumo.ml.GenderResult
+import dev.sr.lumo.ml.MatchResult
 import dev.sr.lumo.ml.MobileFaceNetEngine
 import dev.sr.lumo.ml.VectorMatcher
 import kotlinx.coroutines.CompletableDeferred
@@ -60,6 +62,7 @@ data class BotUiState(
     val age: Int = 0,
     val enrolledCount: Int = 0,
     val greetingEvent: GreetingEvent = GreetingEvent.Idle,
+    val isSpeaking: Boolean = false,
     val settings: AppSettings = AppSettings(),
     val teachers: List<TeacherProfile> = emptyList(),
     val isAdminOpen: Boolean = false,
@@ -80,7 +83,12 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     private val faceAligner = FaceAligner()
     private val vectorMatcher = VectorMatcher()
     private val greetingDecisionEngine = GreetingDecisionEngine()
-    private val audioPlayer = InstantAudioPlayer(appContext)
+    private val _uiState = MutableStateFlow(BotUiState())
+    val uiState: StateFlow<BotUiState> = _uiState.asStateFlow()
+
+    private val audioPlayer = InstantAudioPlayer(appContext) { speaking ->
+        _uiState.update { it.copy(isSpeaking = speaking) }
+    }
     private val enrollmentManager = TeacherEnrollmentManager(
         context = appContext,
         teacherRepository = teacherRepository,
@@ -108,9 +116,6 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var greetHoldUntilMs = 0L
     private var greetHoldJob: Job? = null
-
-    private val _uiState = MutableStateFlow(BotUiState())
-    val uiState: StateFlow<BotUiState> = _uiState.asStateFlow()
 
     init {
         val initialSettings = settingsStore.getSettings()
@@ -173,6 +178,7 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isAdminOpen = true,
                     greetingEvent = GreetingEvent.Idle,
+                    isSpeaking = false,
                     faceOffsetX = 0f,
                     faceOffsetY = 0f,
                     adminStatusMessage = null
@@ -394,20 +400,108 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
 
         when (evaluation) {
             is GateEvaluation.Accepted -> {
-                val box = evaluation.face.boundingBox
-                val offsetX = (((box.exactCenterX() / uprightMirrored.width.toFloat()) - 0.5f) * 2f)
-                    .coerceIn(-1f, 1f)
-                val offsetY = (((box.exactCenterY() / uprightMirrored.height.toFloat()) - 0.5f) * 2f)
-                    .coerceIn(-1f, 1f)
+                val candidates = evaluation.candidates
+                val primaryCandidate = candidates.first()
 
-                val aligned112 = faceAligner.align(uprightMirrored, evaluation.face)
-                if (aligned112 == null) {
-                    if (!adminPaused) {
-                        synchronized(decisionLock) {
-                            greetingDecisionEngine.onNoFace()
+                if (adminPaused) {
+                    val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000L
+                    _uiState.update {
+                        it.copy(
+                            mlKitMs = mlKitMs,
+                            totalMs = totalMs,
+                            faceWidthRatio = primaryCandidate.faceWidthRatio,
+                            headYawDegrees = primaryCandidate.headYawDegrees,
+                            faceOffsetX = 0f,
+                            faceOffsetY = 0f,
+                            greetingEvent = GreetingEvent.Idle,
+                            isSpeaking = false,
+                            statusLabel = "Admin paused · $frameSizeLabel · $delegateLabel",
+                            isFaceDetected = true
+                        )
+                    }
+                    return
+                }
+
+                val teachers = enrolledTeachersRef.get()
+                val skipGenderThreshold =
+                    (_uiState.value.settings.matchThreshold - 0.13f).coerceAtLeast(0.30f)
+
+                var chosenCandidate: DetectedFaceCandidate? = null
+                var chosenAligned: Bitmap? = null
+                var chosenEmbedding: FloatArray? = null
+                var chosenMatch: MatchResult? = null
+                var chosenFaceNetMs = 0L
+
+                var fallbackCandidate: DetectedFaceCandidate? = null
+                var fallbackAligned: Bitmap? = null
+                var fallbackEmbedding: FloatArray? = null
+                var fallbackMatch: MatchResult? = null
+                var fallbackFaceNetMs = 0L
+
+                for (index in candidates.indices) {
+                    val cand = candidates[index]
+                    val aligned = faceAligner.align(uprightMirrored, cand.face) ?: continue
+
+                    var embedding: FloatArray? = null
+                    var fnMs = 0L
+                    synchronized(engineLock) {
+                        val faceNet = ensureEnginesInitialized()?.first
+                        if (faceNet != null) {
+                            val faceNetStartNs = SystemClock.elapsedRealtimeNanos()
+                            embedding = faceNet.getEmbedding(aligned)
+                            fnMs = (SystemClock.elapsedRealtimeNanos() - faceNetStartNs) / 1_000_000L
                         }
                     }
-                    val activeGreeting = if (adminPaused) GreetingEvent.Idle else resolveActiveGreeting(GreetingEvent.Idle)
+
+                    val validEmbedding = embedding ?: continue
+                    val match = vectorMatcher.match(validEmbedding, teachers)
+
+                    if (fallbackCandidate == null) {
+                        fallbackCandidate = cand
+                        fallbackAligned = aligned
+                        fallbackEmbedding = validEmbedding
+                        fallbackMatch = match
+                        fallbackFaceNetMs = fnMs
+                    }
+
+                    val hasNextCandidate = index < candidates.lastIndex
+                    if (hasNextCandidate) {
+                        val matchedTeacher = match.bestTeacher
+                        val isTeacherCandidate =
+                            matchedTeacher != null && match.bestScore >= skipGenderThreshold
+                        val onCooldown = synchronized(decisionLock) {
+                            if (isTeacherCandidate) {
+                                greetingDecisionEngine.isTeacherOnCooldown(matchedTeacher.id)
+                            } else {
+                                greetingDecisionEngine.isGuestOnCooldown(cand.trackingId, validEmbedding)
+                            }
+                        }
+                        if (onCooldown) {
+                            continue
+                        }
+                    }
+
+                    chosenCandidate = cand
+                    chosenAligned = aligned
+                    chosenEmbedding = validEmbedding
+                    chosenMatch = match
+                    chosenFaceNetMs = fnMs
+                    break
+                }
+
+                val activeCandidate = chosenCandidate ?: fallbackCandidate
+                val activeAligned = chosenAligned ?: fallbackAligned
+                val activeEmbedding = chosenEmbedding ?: fallbackEmbedding
+                val activeMatch = chosenMatch ?: fallbackMatch
+                val faceNetMs = if (chosenCandidate != null) chosenFaceNetMs else fallbackFaceNetMs
+
+                if (activeCandidate == null || activeAligned == null ||
+                    activeEmbedding == null || activeMatch == null
+                ) {
+                    synchronized(decisionLock) {
+                        greetingDecisionEngine.onNoFace()
+                    }
+                    val activeGreeting = resolveActiveGreeting(GreetingEvent.Idle)
                     val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000L
                     _uiState.update {
                         it.copy(
@@ -416,8 +510,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                             faceNetMs = 0L,
                             genderMs = 0L,
                             totalMs = totalMs,
-                            faceWidthRatio = evaluation.faceWidthRatio,
-                            headYawDegrees = evaluation.headYawDegrees,
+                            faceWidthRatio = primaryCandidate.faceWidthRatio,
+                            headYawDegrees = primaryCandidate.headYawDegrees,
                             faceOffsetX = 0f,
                             faceOffsetY = 0f,
                             topMatchName = null,
@@ -434,48 +528,25 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                     return
                 }
 
-                if (adminPaused) {
-                    val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000L
-                    _uiState.update {
-                        it.copy(
-                            mlKitMs = mlKitMs,
-                            totalMs = totalMs,
-                            faceWidthRatio = evaluation.faceWidthRatio,
-                            headYawDegrees = evaluation.headYawDegrees,
-                            faceOffsetX = 0f,
-                            faceOffsetY = 0f,
-                            greetingEvent = GreetingEvent.Idle,
-                            statusLabel = "Admin paused · $frameSizeLabel · $delegateLabel",
-                            isFaceDetected = true
-                        )
+                val box = activeCandidate.face.boundingBox
+                val offsetX = (((box.exactCenterX() / uprightMirrored.width.toFloat()) - 0.5f) * 2f)
+                    .coerceIn(-1f, 1f)
+                val offsetY = (((box.exactCenterY() / uprightMirrored.height.toFloat()) - 0.5f) * 2f)
+                    .coerceIn(-1f, 1f)
+
+                val isTeacherCandidate =
+                    activeMatch.bestTeacher != null && activeMatch.bestScore >= skipGenderThreshold
+                val shouldSkipGender = isTeacherCandidate ||
+                    activeMatch.bestScore >= GRAY_ZONE_CUTOFF ||
+                    synchronized(decisionLock) {
+                        greetingDecisionEngine.isTrackLockedToTeacher(activeCandidate.trackingId) ||
+                            greetingDecisionEngine.isGuestOnCooldown(activeCandidate.trackingId, activeEmbedding)
                     }
-                    return
-                }
 
-                var embedding: FloatArray? = null
-                var faceNetMs = 0L
-                synchronized(engineLock) {
-                    val faceNet = ensureEnginesInitialized()?.first
-                    if (faceNet != null) {
-                        val faceNetStartNs = SystemClock.elapsedRealtimeNanos()
-                        embedding = faceNet.getEmbedding(aligned112)
-                        faceNetMs = (SystemClock.elapsedRealtimeNanos() - faceNetStartNs) / 1_000_000L
-                    }
-                }
-
-                val validEmbedding = embedding ?: return
-                val teachers = enrolledTeachersRef.get()
-                val matchResult = vectorMatcher.match(validEmbedding, teachers)
-
-                // Skip GenderEngine on teacher matches above the medium threshold to save latency.
-                val skipGenderThreshold = (_uiState.value.settings.matchThreshold - 0.13f).coerceAtLeast(0.30f)
                 var genderResult: GenderResult? = null
                 var genderMs = 0L
-                if (matchResult.bestTeacher == null || matchResult.bestScore < skipGenderThreshold) {
-                    val genderCrop96 = faceAligner.extractGenderCrop96(
-                        uprightMirrored,
-                        box
-                    )
+                if (!shouldSkipGender) {
+                    val genderCrop96 = faceAligner.extractGenderCrop96(uprightMirrored, box)
                     synchronized(engineLock) {
                         val gender = ensureEnginesInitialized()?.second
                         if (gender != null) {
@@ -488,9 +559,11 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
 
                 val decision = synchronized(decisionLock) {
                     greetingDecisionEngine.evaluate(
-                        matchResult = matchResult,
+                        matchResult = activeMatch,
                         enrolledTeacherCount = teachers.size,
-                        genderResult = genderResult
+                        genderResult = genderResult,
+                        trackingId = activeCandidate.trackingId,
+                        embedding = activeEmbedding
                     )
                 }
                 val activeGreeting = resolveActiveGreeting(decision)
@@ -498,31 +571,31 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                 val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000L
 
                 val nowMs = SystemClock.elapsedRealtime()
-                val shouldUpdatePreview =
-                    (nowMs - lastPreviewUpdateMs) >= PREVIEW_THROTTLE_MS ||
-                        _uiState.value.alignedFace == null
-                val previewBitmap = if (shouldUpdatePreview) {
+                val showHud = _uiState.value.settings.showDebugHud
+                val previewBitmap = if (showHud &&
+                    ((nowMs - lastPreviewUpdateMs) >= PREVIEW_THROTTLE_MS || _uiState.value.alignedFace == null)
+                ) {
                     lastPreviewUpdateMs = nowMs
-                    aligned112.copy(Bitmap.Config.ARGB_8888, false)
+                    activeAligned.copy(Bitmap.Config.ARGB_8888, false)
                 } else {
                     null
                 }
 
-                val baseStatus = matchResult.bestTeacher?.displayName ?: "Aligned"
+                val baseStatus = activeMatch.bestTeacher?.displayName ?: "Aligned"
                 _uiState.update {
                     it.copy(
-                        alignedFace = previewBitmap ?: it.alignedFace,
+                        alignedFace = if (showHud) (previewBitmap ?: it.alignedFace) else null,
                         mlKitMs = mlKitMs,
                         faceNetMs = faceNetMs,
                         genderMs = genderMs,
                         totalMs = totalMs,
-                        faceWidthRatio = evaluation.faceWidthRatio,
-                        headYawDegrees = evaluation.headYawDegrees,
+                        faceWidthRatio = activeCandidate.faceWidthRatio,
+                        headYawDegrees = activeCandidate.headYawDegrees,
                         faceOffsetX = offsetX,
                         faceOffsetY = offsetY,
-                        topMatchName = matchResult.bestTeacher?.displayName,
-                        matchScore = matchResult.bestScore,
-                        matchMargin = matchResult.marginOverSecondBest,
+                        topMatchName = activeMatch.bestTeacher?.displayName,
+                        matchScore = activeMatch.bestScore,
+                        matchMargin = activeMatch.marginOverSecondBest,
                         gender = genderResult?.gender,
                         genderConfidence = genderResult?.confidence ?: 0f,
                         age = genderResult?.age ?: 0,
@@ -665,6 +738,7 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     private companion object {
         const val LOG_TAG = "LumoPipeline"
         const val PREVIEW_THROTTLE_MS = 150L
+        const val GRAY_ZONE_CUTOFF = 0.32f
         const val GREET_HOLD_MS = 3_500L
         const val LIVE_CAPTURE_TIMEOUT_MS = 1_500L
     }

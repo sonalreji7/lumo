@@ -2,12 +2,14 @@ package dev.sr.lumo.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.media.SoundPool
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -17,6 +19,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Calendar
@@ -29,23 +32,27 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Plays pre-baked WAV greetings via [SoundPool] for sub-5ms playback and bakes
- * missing generic/teacher WAVs offline via [TextToSpeech.synthesizeToFile].
+ * Plays pre-baked WAV greetings via [SoundPool] for sub-5ms playback (falling back to
+ * [MediaPlayer] if missing from SoundPool or larger than 900KB) and bakes missing
+ * generic/teacher WAVs offline via [TextToSpeech.synthesizeToFile].
  */
-class InstantAudioPlayer(context: Context) {
+class InstantAudioPlayer(
+    context: Context,
+    private val onSpeakingStateChanged: ((Boolean) -> Unit)? = null
+) {
 
     private val appContext = context.applicationContext
     private val audioDir = File(appContext.filesDir, "audio").apply { mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val audioAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
     private val soundPool: SoundPool = SoundPool.Builder()
         .setMaxStreams(2)
-        .setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-        )
+        .setAudioAttributes(audioAttributes)
         .build()
 
     private val soundIds = ConcurrentHashMap<String, Int>()
@@ -58,6 +65,9 @@ class InstantAudioPlayer(context: Context) {
     private var ttsInstance: TextToSpeech? = null
     @Volatile
     private var isReleased = false
+    private val mediaPlayerLock = Any()
+    private var activeMediaPlayer: MediaPlayer? = null
+    private var playbackJob: Job? = null
 
     private val utteranceListener = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) = Unit
@@ -175,18 +185,118 @@ class InstantAudioPlayer(context: Context) {
 
     fun play(audioKey: String) {
         if (isReleased) return
-        val voiceSoundId = soundIds[audioKey] ?: return
+        val audioFile = File(audioDir, "$audioKey.wav")
+        val fileExists = audioFile.isFile && audioFile.length() > WAV_HEADER_BYTES
+        val voiceSoundId = soundIds[audioKey]
+        if (voiceSoundId == null && !fileExists) return
+
+        val useMediaPlayer = voiceSoundId == null || (fileExists && audioFile.length() > MAX_SOUNDPOOL_BYTES)
         val chimeId = soundIds[CHIME_KEY]
+
+        playbackJob?.cancel()
+        releaseActiveMediaPlayer()
         if (chimeId != null) {
             soundPool.play(chimeId, 0.45f, 0.45f, 1, 0, 1f)
-            scope.launch {
+        }
+
+        playbackJob = scope.launch {
+            if (chimeId != null) {
                 delay(CHIME_DELAY_MS)
+            }
+            if (isReleased) return@launch
+
+            onSpeakingStateChanged?.invoke(true)
+            if (useMediaPlayer && fileExists) {
+                playViaMediaPlayer(audioFile)
+            } else if (voiceSoundId != null) {
+                soundPool.play(voiceSoundId, 1f, 1f, 1, 0, 1f)
+                val durationMs = estimateWavDurationMs(audioFile)
+                delay(durationMs)
                 if (!isReleased) {
-                    soundPool.play(voiceSoundId, 1f, 1f, 1, 0, 1f)
+                    onSpeakingStateChanged?.invoke(false)
+                }
+            } else {
+                onSpeakingStateChanged?.invoke(false)
+            }
+        }
+    }
+
+    private fun playViaMediaPlayer(audioFile: File) {
+        if (isReleased) return
+        val player = MediaPlayer()
+        try {
+            player.setAudioAttributes(audioAttributes)
+            player.setDataSource(audioFile.absolutePath)
+            player.setOnCompletionListener { mp ->
+                synchronized(mediaPlayerLock) {
+                    if (activeMediaPlayer === mp) activeMediaPlayer = null
+                }
+                runCatching { mp.release() }
+                onSpeakingStateChanged?.invoke(false)
+            }
+            player.setOnErrorListener { mp, _, _ ->
+                synchronized(mediaPlayerLock) {
+                    if (activeMediaPlayer === mp) activeMediaPlayer = null
+                }
+                runCatching { mp.release() }
+                onSpeakingStateChanged?.invoke(false)
+                true
+            }
+            player.prepare()
+            synchronized(mediaPlayerLock) {
+                if (isReleased) {
+                    runCatching { player.release() }
+                    return
+                }
+                activeMediaPlayer?.let { prev ->
+                    runCatching {
+                        if (prev.isPlaying) prev.stop()
+                        prev.release()
+                    }
+                }
+                activeMediaPlayer = player
+            }
+            player.start()
+        } catch (_: Throwable) {
+            synchronized(mediaPlayerLock) {
+                if (activeMediaPlayer === player) activeMediaPlayer = null
+            }
+            runCatching { player.release() }
+            onSpeakingStateChanged?.invoke(false)
+        }
+    }
+
+    private fun releaseActiveMediaPlayer() {
+        synchronized(mediaPlayerLock) {
+            activeMediaPlayer?.let { mp ->
+                runCatching {
+                    if (mp.isPlaying) mp.stop()
+                    mp.release()
+                }
+                activeMediaPlayer = null
+            }
+        }
+    }
+
+    private fun estimateWavDurationMs(audioFile: File): Long {
+        if (!audioFile.isFile || audioFile.length() <= WAV_HEADER_BYTES) {
+            return DEFAULT_SPEAKING_MS
+        }
+        return try {
+            RandomAccessFile(audioFile, "r").use { raf ->
+                val header = ByteArray(WAV_HEADER_BYTES.toInt())
+                raf.readFully(header)
+                val bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+                val byteRate = bb.getInt(28)
+                val dataBytes = (audioFile.length() - WAV_HEADER_BYTES).coerceAtLeast(0L)
+                if (byteRate > 0) {
+                    ((dataBytes * 1000L) / byteRate).coerceIn(MIN_SPEAKING_MS, MAX_SPEAKING_MS)
+                } else {
+                    DEFAULT_SPEAKING_MS
                 }
             }
-        } else {
-            soundPool.play(voiceSoundId, 1f, 1f, 1, 0, 1f)
+        } catch (_: Throwable) {
+            DEFAULT_SPEAKING_MS
         }
     }
 
@@ -254,6 +364,9 @@ class InstantAudioPlayer(context: Context) {
     fun release() {
         if (isReleased) return
         isReleased = true
+        playbackJob?.cancel()
+        releaseActiveMediaPlayer()
+        onSpeakingStateChanged?.invoke(false)
         scope.cancel()
         ttsReady.complete(false)
         pendingUtterances.values.forEach { it.complete(false) }
@@ -270,7 +383,10 @@ class InstantAudioPlayer(context: Context) {
     private fun loadExistingWavs() {
         if (isReleased) return
         val wavFiles = audioDir.listFiles { file ->
-            file.isFile && file.extension.equals("wav", ignoreCase = true) && file.length() > WAV_HEADER_BYTES
+            file.isFile &&
+                file.extension.equals("wav", ignoreCase = true) &&
+                file.length() > WAV_HEADER_BYTES &&
+                file.length() <= MAX_SOUNDPOOL_BYTES
         } ?: return
 
         for (file in wavFiles) {
@@ -350,6 +466,8 @@ class InstantAudioPlayer(context: Context) {
                             ) {
                                 engine.setLanguage(Locale.US)
                             }
+                            engine.setPitch(1.05f)
+                            engine.setSpeechRate(0.96f)
                             engine.setOnUtteranceProgressListener(utteranceListener)
                         }
                         ttsReady.complete(true)
@@ -374,9 +492,13 @@ class InstantAudioPlayer(context: Context) {
 
     companion object {
         private const val WAV_HEADER_BYTES = 44L
+        private const val MAX_SOUNDPOOL_BYTES = 900L * 1024L
         private const val SYNTHESIS_TIMEOUT_MS = 10_000L
         private const val CHIME_KEY = "chime"
         private const val CHIME_DELAY_MS = 110L
+        private const val DEFAULT_SPEAKING_MS = 1_800L
+        private const val MIN_SPEAKING_MS = 800L
+        private const val MAX_SPEAKING_MS = 6_000L
 
         private val GENERIC_PHRASES = listOf(
             "morning_sir" to "Good morning, Sir!",

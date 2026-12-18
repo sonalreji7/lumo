@@ -70,7 +70,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -94,6 +98,7 @@ import dev.sr.lumo.domain.GreetingEvent
 import dev.sr.lumo.ui.theme.LumoTheme
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.random.Random
 
 private val LumoBackground = Color(0xFF060910)
 private val EyeCyan = Color(0xFF5CE1E6)
@@ -237,8 +242,9 @@ fun BotContent(
             .fillMaxSize()
             .background(LumoBackground)
     ) {
-        BotEyes(
+        BotFace(
             isFaceDetected = uiState.isFaceDetected,
+            isSpeaking = uiState.isSpeaking,
             faceOffsetX = uiState.faceOffsetX,
             faceOffsetY = uiState.faceOffsetY,
             greetingEvent = uiState.greetingEvent,
@@ -265,7 +271,7 @@ fun BotContent(
             exit = fadeOut(tween(240)),
             modifier = Modifier
                 .align(Alignment.Center)
-                .padding(top = 224.dp, start = 24.dp, end = 24.dp)
+                .padding(top = 282.dp, start = 24.dp, end = 24.dp)
         ) {
             greetEvent?.let { greet ->
                 Text(
@@ -393,8 +399,9 @@ private fun AdminPinDialog(
 }
 
 @Composable
-private fun BotEyes(
+private fun BotFace(
     isFaceDetected: Boolean,
+    isSpeaking: Boolean,
     faceOffsetX: Float,
     faceOffsetY: Float,
     greetingEvent: GreetingEvent,
@@ -405,7 +412,7 @@ private fun BotEyes(
     val isVerifying = greetingEvent is GreetingEvent.Verifying
 
     val blinkScaleY = remember { Animatable(1f) }
-    val infiniteTransition = rememberInfiniteTransition(label = "BotEyeIdle")
+    val infiniteTransition = rememberInfiniteTransition(label = "BotFaceIdle")
 
     val idleBreathScale by infiniteTransition.animateFloat(
         initialValue = 1.0f,
@@ -418,13 +425,23 @@ private fun BotEyes(
     )
 
     val idleGlowAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.22f,
-        targetValue = 0.38f,
+        initialValue = 0.24f,
+        targetValue = 0.40f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "IdleGlowAlpha"
+    )
+
+    val speakPulse by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 135, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "MouthSpeakPulse"
     )
 
     val eyeColor by animateColorAsState(
@@ -438,8 +455,9 @@ private fun BotEyes(
     )
 
     val targetScale = when {
-        isGreeting -> 1.12f
-        isFaceDetected -> 1.07f
+        isGreeting -> 1.10f
+        isVerifying -> 1.15f
+        isFaceDetected -> 1.06f
         else -> idleBreathScale
     }
     val focusScale by animateFloatAsState(
@@ -448,10 +466,34 @@ private fun BotEyes(
         label = "FocusScale"
     )
 
-    val squintProgress by animateFloatAsState(
+    val smileEyeProgress by animateFloatAsState(
         targetValue = if (isGreeting) 1f else 0f,
         animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-        label = "GreetSquint"
+        label = "SmileEyeProgress"
+    )
+
+    val blushAlpha by animateFloatAsState(
+        targetValue = if (isGreeting) 0.36f else 0f,
+        animationSpec = tween(durationMillis = 280),
+        label = "BlushAlpha"
+    )
+
+    val verifyingMouthProgress by animateFloatAsState(
+        targetValue = if (isVerifying) 1f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "VerifyingMouthProgress"
+    )
+
+    val greetMouthProgress by animateFloatAsState(
+        targetValue = if (isGreeting) 1f else 0f,
+        animationSpec = tween(durationMillis = 220),
+        label = "GreetMouthProgress"
+    )
+
+    val speakingWeight by animateFloatAsState(
+        targetValue = if (isGreeting && isSpeaking) 1f else 0f,
+        animationSpec = tween(durationMillis = 120),
+        label = "SpeakingWeight"
     )
 
     val gazeOffsetX by animateFloatAsState(
@@ -471,72 +513,198 @@ private fun BotEyes(
             blinkScaleY.snapTo(1f)
             return@LaunchedEffect
         }
-        var blinkCount = 0
         while (true) {
-            delay(3200L)
-            blinkCount++
-            blinkScaleY.animateTo(0.08f, animationSpec = tween(durationMillis = 80))
+            delay(Random.nextLong(2400L, 4300L))
+            blinkScaleY.animateTo(0.08f, animationSpec = tween(durationMillis = 75))
             delay(35L)
-            blinkScaleY.animateTo(1f, animationSpec = tween(durationMillis = 120))
+            blinkScaleY.animateTo(1f, animationSpec = tween(durationMillis = 115))
 
-            if (blinkCount % 3 == 0) {
-                delay(140L)
-                blinkScaleY.animateTo(0.08f, animationSpec = tween(durationMillis = 75))
+            if (Random.nextFloat() < 0.30f) {
+                delay(130L)
+                blinkScaleY.animateTo(0.08f, animationSpec = tween(durationMillis = 70))
                 delay(30L)
-                blinkScaleY.animateTo(1f, animationSpec = tween(durationMillis = 110))
+                blinkScaleY.animateTo(1f, animationSpec = tween(durationMillis = 105))
             }
         }
     }
 
     Canvas(
         modifier = modifier
-            .width(300.dp)
-            .height(150.dp)
+            .width(320.dp)
+            .height(220.dp)
     ) {
-        val eyeWidth = size.width * 0.28f * focusScale
-        val baseEyeHeight = size.height * 0.68f * focusScale
+        val eyeWidth = size.width * 0.25f * focusScale
+        val baseEyeHeight = size.height * 0.45f * focusScale
         val eyeHeight = (baseEyeHeight * blinkScaleY.value).coerceAtLeast(8f)
         val corner = CornerRadius(eyeWidth / 2f, eyeWidth / 2f)
 
-        val centerY = size.height / 2f + gazeOffsetY
-        val leftCenterX = size.width * 0.28f + gazeOffsetX
-        val rightCenterX = size.width * 0.72f + gazeOffsetX
+        val eyeCenterY = size.height * 0.40f + gazeOffsetY
+        val leftCenterX = size.width * 0.29f + gazeOffsetX
+        val rightCenterX = size.width * 0.71f + gazeOffsetX
 
         val glowAlpha = when {
-            isGreeting -> 0.62f
-            isFaceDetected -> 0.45f
+            isGreeting -> 0.56f
+            isVerifying -> 0.48f
+            isFaceDetected -> 0.44f
             else -> idleGlowAlpha
         }
 
-        listOf(leftCenterX, rightCenterX).forEach { cx ->
-            val glowRadius = eyeWidth * if (isGreeting) 1.28f else 1.1f
+        // 1. Eyes + Specular Shine + Joyful ^ ^ Smile Morph + Cheek Blush
+        listOf(leftCenterX to -1f, rightCenterX to 1f).forEach { (cx, sideSign) ->
+            val glowRadius = eyeWidth * if (isGreeting) 1.32f else 1.12f
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
                         eyeColor.copy(alpha = glowAlpha),
                         Color.Transparent
                     ),
-                    center = Offset(cx, centerY),
+                    center = Offset(cx, eyeCenterY),
                     radius = glowRadius
                 ),
                 radius = glowRadius,
-                center = Offset(cx, centerY)
+                center = Offset(cx, eyeCenterY)
             )
 
-            drawRoundRect(
-                color = eyeColor,
-                topLeft = Offset(cx - eyeWidth / 2f, centerY - eyeHeight / 2f),
-                size = Size(eyeWidth, eyeHeight),
-                cornerRadius = corner
-            )
-
-            if (squintProgress > 0.01f) {
-                val cutoutRadius = eyeWidth * 0.72f
-                val cutoutOffsetY = centerY + eyeHeight * 0.56f + cutoutRadius * (1f - squintProgress)
+            // Cheek blush ovals beneath outer edge of eyes
+            if (blushAlpha > 0.01f) {
+                val blushCenter = Offset(
+                    x = cx + sideSign * eyeWidth * 0.30f,
+                    y = eyeCenterY + baseEyeHeight * 0.62f
+                )
+                val blushRadius = eyeWidth * 0.48f
                 drawCircle(
-                    color = LumoBackground,
-                    radius = cutoutRadius,
-                    center = Offset(cx, cutoutOffsetY)
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFFFF7EB6).copy(alpha = blushAlpha),
+                            Color.Transparent
+                        ),
+                        center = blushCenter,
+                        radius = blushRadius
+                    ),
+                    radius = blushRadius,
+                    center = blushCenter
+                )
+            }
+
+            // Rounded-oval eye + specular highlight dots (fades out during Greet ^ ^ smile)
+            val ovalAlpha = (1f - smileEyeProgress).coerceIn(0f, 1f)
+            if (ovalAlpha > 0.01f) {
+                drawRoundRect(
+                    color = eyeColor.copy(alpha = ovalAlpha),
+                    topLeft = Offset(cx - eyeWidth / 2f, eyeCenterY - eyeHeight / 2f),
+                    size = Size(eyeWidth, eyeHeight),
+                    cornerRadius = corner
+                )
+                if (blinkScaleY.value > 0.45f) {
+                    val shineRadius = eyeWidth * 0.14f
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.85f * ovalAlpha),
+                        radius = shineRadius,
+                        center = Offset(
+                            x = cx - eyeWidth * 0.16f,
+                            y = eyeCenterY - eyeHeight * 0.22f
+                        )
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.55f * ovalAlpha),
+                        radius = shineRadius * 0.55f,
+                        center = Offset(
+                            x = cx + eyeWidth * 0.15f,
+                            y = eyeCenterY + eyeHeight * 0.16f
+                        )
+                    )
+                }
+            }
+
+            // Joyful upward-curved ^ ^ smiling eyes during Greet
+            if (smileEyeProgress > 0.01f) {
+                val archHalfWidth = eyeWidth * 0.52f
+                val archHeight = eyeWidth * 0.42f * smileEyeProgress
+                val archBaseY = eyeCenterY + archHeight * 0.35f
+                val archPath = Path().apply {
+                    moveTo(cx - archHalfWidth, archBaseY)
+                    quadraticTo(cx, archBaseY - archHeight * 2f, cx + archHalfWidth, archBaseY)
+                }
+                drawPath(
+                    path = archPath,
+                    color = eyeColor.copy(alpha = smileEyeProgress),
+                    style = Stroke(
+                        width = eyeWidth * 0.22f,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+            }
+        }
+
+        // 2. Cute Animated Companion Mouth
+        val mouthCenterX = size.width * 0.50f + gazeOffsetX * 0.45f
+        val mouthCenterY = size.height * 0.78f + gazeOffsetY * 0.35f
+
+        when {
+            greetMouthProgress > 0.15f -> {
+                // Happy open D-grin when Greet is active; oscillates height/width smoothly while speaking
+                val mouthScale = greetMouthProgress
+                val speakFactor = speakingWeight * speakPulse
+                val mouthHalfW = (30.dp.toPx() - 4.dp.toPx() * speakFactor) * mouthScale
+                val mouthDepth = (18.dp.toPx() + 14.dp.toPx() * speakFactor) * mouthScale
+                val topCurveY = mouthCenterY - 4.dp.toPx() * mouthScale
+
+                val grinPath = Path().apply {
+                    moveTo(mouthCenterX - mouthHalfW, topCurveY)
+                    quadraticTo(
+                        mouthCenterX,
+                        topCurveY + 3.dp.toPx() * mouthScale,
+                        mouthCenterX + mouthHalfW,
+                        topCurveY
+                    )
+                    quadraticTo(
+                        mouthCenterX,
+                        topCurveY + mouthDepth * 1.65f,
+                        mouthCenterX - mouthHalfW,
+                        topCurveY
+                    )
+                    close()
+                }
+                drawPath(path = grinPath, color = eyeColor)
+                drawPath(
+                    path = grinPath,
+                    color = eyeColor,
+                    style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+            }
+
+            verifyingMouthProgress > 0.2f -> {
+                // Small curious "o" attentive mouth while verifying
+                val oWidth = 14.dp.toPx() * verifyingMouthProgress
+                val oHeight = 17.dp.toPx() * verifyingMouthProgress
+                drawRoundRect(
+                    color = eyeColor.copy(alpha = 0.92f),
+                    topLeft = Offset(mouthCenterX - oWidth / 2f, mouthCenterY - oHeight / 2f),
+                    size = Size(oWidth, oHeight),
+                    cornerRadius = CornerRadius(oWidth / 2f, oWidth / 2f),
+                    style = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round)
+                )
+            }
+
+            else -> {
+                // Cute gentle curved smile in Idle with subtle breathing motion
+                val breathDelta = (idleBreathScale - 1.0f) * 80f
+                val smileHalfW = 20.dp.toPx() + breathDelta * 0.4f
+                val smileDip = 9.dp.toPx() + breathDelta * 0.5f
+                val smilePath = Path().apply {
+                    moveTo(mouthCenterX - smileHalfW, mouthCenterY - smileDip * 0.25f)
+                    quadraticTo(
+                        mouthCenterX,
+                        mouthCenterY + smileDip,
+                        mouthCenterX + smileHalfW,
+                        mouthCenterY - smileDip * 0.25f
+                    )
+                }
+                drawPath(
+                    path = smilePath,
+                    color = eyeColor.copy(alpha = 0.88f),
+                    style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round)
                 )
             }
         }

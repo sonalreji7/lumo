@@ -81,7 +81,7 @@ class SettingsStore(context: Context) {
 
         const val DEFAULT_TEACHER_COOLDOWN_SEC = 10
         const val DEFAULT_GUEST_COOLDOWN_SEC = 5
-        const val DEFAULT_SHOW_DEBUG_HUD = true
+        const val DEFAULT_SHOW_DEBUG_HUD = false
         const val DEFAULT_ADMIN_PIN = "1234"
         const val DEFAULT_MATCH_THRESHOLD = 0.55f
         const val DEFAULT_MIN_FACE_WIDTH_RATIO = 0.12f

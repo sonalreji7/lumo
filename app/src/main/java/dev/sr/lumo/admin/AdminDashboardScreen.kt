@@ -322,6 +322,39 @@ private fun SettingsCard(
                 color = AccentCyan
             )
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Debug Mode (Live Preview & Telemetry)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFFE2E8F0)
+                    )
+                    Text(
+                        text = "Show live aligned camera preview, FPS/ms timings, and match scores",
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+                Switch(
+                    checked = settings.showDebugHud,
+                    onCheckedChange = onShowDebugHudChange,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AdminBg,
+                        checkedTrackColor = AccentCyan
+                    )
+                )
+            }
+
             Column {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -412,22 +445,6 @@ private fun SettingsCard(
                     colors = SliderDefaults.colors(
                         thumbColor = AccentCyan,
                         activeTrackColor = AccentCyan
-                    )
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Show Debug HUD", fontSize = 14.sp, color = Color(0xFFE2E8F0))
-                Switch(
-                    checked = settings.showDebugHud,
-                    onCheckedChange = onShowDebugHudChange,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = AdminBg,
-                        checkedTrackColor = AccentCyan
                     )
                 )
             }

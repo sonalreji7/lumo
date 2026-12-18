@@ -61,37 +61,54 @@ class FaceDetectorGate {
             return GateEvaluation.NoFace
         }
 
-        val largestFace = faces.maxByOrNull { face ->
+        val sortedFaces = faces.sortedByDescending { face ->
             face.boundingBox.width().toLong() * face.boundingBox.height().toLong()
-        } ?: return GateEvaluation.NoFace
+        }
 
+        val validCandidates = sortedFaces.mapNotNull { face ->
+            val faceWidthRatio = face.boundingBox.width().toFloat() / uprightWidth.toFloat()
+            val headYawDegrees = face.headEulerAngleY
+            if (abs(headYawDegrees) <= MAX_YAW_DEGREES && faceWidthRatio >= minFaceWidthRatio) {
+                DetectedFaceCandidate(
+                    face = face,
+                    faceWidthRatio = faceWidthRatio,
+                    headYawDegrees = headYawDegrees,
+                    trackingId = face.trackingId
+                )
+            } else {
+                null
+            }
+        }.take(MAX_CANDIDATE_FACES)
+
+        if (validCandidates.isNotEmpty()) {
+            return GateEvaluation.Accepted(candidates = validCandidates)
+        }
+
+        val largestFace = sortedFaces.first()
         val faceWidthRatio = largestFace.boundingBox.width().toFloat() / uprightWidth.toFloat()
         val headYawDegrees = largestFace.headEulerAngleY
-
-        return when {
-            abs(headYawDegrees) > MAX_YAW_DEGREES -> GateEvaluation.Dropped(
-                faceWidthRatio = faceWidthRatio,
-                headYawDegrees = headYawDegrees,
-                reason = DropReason.YAW_TOO_LARGE
-            )
-
-            faceWidthRatio < minFaceWidthRatio -> GateEvaluation.Dropped(
-                faceWidthRatio = faceWidthRatio,
-                headYawDegrees = headYawDegrees,
-                reason = DropReason.FACE_TOO_SMALL
-            )
-
-            else -> GateEvaluation.Accepted(
-                face = largestFace,
-                faceWidthRatio = faceWidthRatio,
-                headYawDegrees = headYawDegrees
-            )
+        val reason = if (abs(headYawDegrees) > MAX_YAW_DEGREES) {
+            DropReason.YAW_TOO_LARGE
+        } else {
+            DropReason.FACE_TOO_SMALL
         }
+        return GateEvaluation.Dropped(
+            faceWidthRatio = faceWidthRatio,
+            headYawDegrees = headYawDegrees,
+            reason = reason
+        )
     }
 
     fun close() {
         detector.close()
     }
+
+    data class DetectedFaceCandidate(
+        val face: Face,
+        val faceWidthRatio: Float,
+        val headYawDegrees: Float,
+        val trackingId: Int?
+    )
 
     sealed interface GateEvaluation {
         data object NoFace : GateEvaluation
@@ -103,10 +120,13 @@ class FaceDetectorGate {
         ) : GateEvaluation
 
         data class Accepted(
-            val face: Face,
-            val faceWidthRatio: Float,
-            val headYawDegrees: Float
-        ) : GateEvaluation
+            val candidates: List<DetectedFaceCandidate>
+        ) : GateEvaluation {
+            val face: Face get() = candidates.first().face
+            val faceWidthRatio: Float get() = candidates.first().faceWidthRatio
+            val headYawDegrees: Float get() = candidates.first().headYawDegrees
+            val trackingId: Int? get() = candidates.first().trackingId
+        }
     }
 
     enum class DropReason {
@@ -118,5 +138,6 @@ class FaceDetectorGate {
         const val MAX_YAW_DEGREES = 30f
         const val MIN_FACE_WIDTH_RATIO = 0.12f
         private const val DETECTOR_MIN_FACE_SIZE = 0.08f
+        private const val MAX_CANDIDATE_FACES = 2
     }
 }
