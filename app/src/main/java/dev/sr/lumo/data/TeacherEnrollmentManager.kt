@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.ImageDecoder
@@ -12,6 +13,12 @@ import android.graphics.Paint
 import android.net.Uri
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetectorOptions
 import dev.sr.lumo.audio.InstantAudioPlayer
 import dev.sr.lumo.camera.FaceAligner
 import dev.sr.lumo.ml.FaceDetectorGate
@@ -30,6 +37,9 @@ import java.io.FileOutputStream
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 data class EnrollmentDraft(
     val embeddings: List<List<Float>>,
@@ -216,6 +226,14 @@ class TeacherEnrollmentManager(
         val tmpDir = File(appContext.cacheDir, "bulk_import_${System.currentTimeMillis()}").apply {
             mkdirs()
         }
+        val staticDetectorOptions = FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+            .setMinFaceSize(0.05f)
+            .build()
+        val staticDetector: FaceDetector = FaceDetection.getClient(staticDetectorOptions)
+
         try {
             val inputStream = appContext.contentResolver.openInputStream(zipUri)
                 ?: error("Unable to open selected ZIP file")
@@ -250,6 +268,10 @@ class TeacherEnrollmentManager(
             val jsonFile = facultyJsonFile
                 ?: error("ZIP is missing faculty.json")
             val entries = bulkJson.decodeFromString<List<BulkFacultyEntry>>(jsonFile.readText())
+            val existingIds = teacherRepository.teachers.value
+                .filter { it.embeddings.isNotEmpty() }
+                .mapTo(HashSet()) { it.id }
+
             val total = entries.size
             var processed = 0
             val importedProfiles = ArrayList<TeacherProfile>(total)
@@ -262,6 +284,12 @@ class TeacherEnrollmentManager(
                 val genderEngine = getOrCreateCpuGenderEngine()
 
                 for (entry in entries) {
+                    if (entry.id in existingIds) {
+                        processed++
+                        onProgress(processed, total, importedProfiles.size, skippedItems.size)
+                        continue
+                    }
+
                     val labelName = entry.rawName.ifBlank { entry.firstName }.ifBlank { entry.id }
                     val relImage = entry.imageFile.trimStart('/')
                     val imgFile = if (relImage.isNotBlank()) File(tmpDir, relImage) else null
@@ -275,24 +303,34 @@ class TeacherEnrollmentManager(
                         continue
                     }
 
-                    val decoded = decodeFileSafely(imgFile)
-                    if (decoded == null) {
+                    val normBitmap = decodeAndNormalizePortrait(imgFile)
+                    if (normBitmap == null) {
                         skippedItems.add(
-                            BulkSkippedItem(entry.id, labelName, "Corrupt or unreadable image")
+                            BulkSkippedItem(entry.id, labelName, "decode_failed")
                         )
                         processed++
                         onProgress(processed, total, importedProfiles.size, skippedItems.size)
                         continue
                     }
 
-                    val detectBitmap = if (decoded.width < MIN_DETECT_SIDE_PX || decoded.height < MIN_DETECT_SIDE_PX) {
-                        decoded.scale(decoded.width * 2, decoded.height * 2, true)
-                    } else {
-                        decoded
-                    }
+                    var detectionBitmap: Bitmap = normBitmap
+                    var paddedBitmap: Bitmap? = null
 
                     try {
-                        val face = faceDetectorGate.detectLargestFace(detectBitmap)
+                        // Pass 1: static ACCURATE detector on normalized portrait
+                        var face = detectLargestStaticFace(staticDetector, normBitmap)
+
+                        // Pass 2: 30% light border padding fallback for tightly cropped passport/ID portraits
+                        if (face == null) {
+                            val padded = addPortraitBorder(normBitmap)
+                            paddedBitmap = padded
+                            val paddedFace = detectLargestStaticFace(staticDetector, padded)
+                            if (paddedFace != null) {
+                                detectionBitmap = padded
+                                face = paddedFace
+                            }
+                        }
+
                         if (face == null) {
                             skippedItems.add(
                                 BulkSkippedItem(entry.id, labelName, "No face detected")
@@ -310,15 +348,8 @@ class TeacherEnrollmentManager(
                             continue
                         }
 
-                        val aligned = faceAligner.align(detectBitmap, face)
-                        if (aligned == null) {
-                            skippedItems.add(
-                                BulkSkippedItem(entry.id, labelName, "Missing facial landmarks for alignment")
-                            )
-                            continue
-                        }
-
-                        val alignedCopy = aligned.copy(Bitmap.Config.ARGB_8888, false)
+                        // Align with eye landmarks when available; otherwise fall back to 15%-expanded square box crop
+                        val alignedCopy = alignOrCropFallback(detectionBitmap, face)
                         val flipped = flipHorizontal(alignedCopy)
                         val brighter = adjustBrightness(alignedCopy, 1.15f)
                         val darker = adjustBrightness(alignedCopy, 0.85f)
@@ -338,9 +369,9 @@ class TeacherEnrollmentManager(
                             entry.honorific.equals("Sir", ignoreCase = true) -> "Sir"
                             entry.honorific.equals("Ma'am", ignoreCase = true) -> "Ma'am"
                             entry.honorific.equals("AUTO", ignoreCase = true) -> {
-                                val crop96 = faceAligner.extractGenderCrop96(detectBitmap, face.boundingBox)
+                                val crop96 = faceAligner.extractGenderCrop96(detectionBitmap, face.boundingBox)
                                 val genderResult = genderEngine.classify(crop96)
-                                if (crop96 !== detectBitmap) crop96.recycle()
+                                if (crop96 !== detectionBitmap) crop96.recycle()
                                 if (genderResult.gender == "M") "Sir" else "Ma'am"
                             }
                             else -> ""
@@ -370,17 +401,19 @@ class TeacherEnrollmentManager(
                             )
                         )
                     } finally {
-                        if (detectBitmap !== decoded) {
-                            detectBitmap.recycle()
-                        }
-                        decoded.recycle()
+                        paddedBitmap?.recycle()
+                        normBitmap.recycle()
                         processed++
                         onProgress(processed, total, importedProfiles.size, skippedItems.size)
                     }
                 }
             }
 
-            val allTeachers = teacherRepository.saveAll(importedProfiles)
+            val allTeachers = if (importedProfiles.isNotEmpty()) {
+                teacherRepository.saveAll(importedProfiles)
+            } else {
+                teacherRepository.teachers.value
+            }
             vectorMatcher?.updateGallery(allTeachers)
             audioPlayer.enqueueBackgroundBaking(allTeachers)
 
@@ -391,6 +424,7 @@ class TeacherEnrollmentManager(
                 skippedItems = skippedItems
             )
         } finally {
+            staticDetector.close()
             tmpDir.deleteRecursively()
         }
     }
@@ -464,26 +498,120 @@ class TeacherEnrollmentManager(
         return "${base}_$suffix"
     }
 
-    private fun decodeFileSafely(file: File): Bitmap? {
+    private fun decodeAndNormalizePortrait(file: File): Bitmap? {
         return try {
+            val bytes = file.readBytes()
+            if (bytes.isEmpty()) return null
+
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
             var sampleSize = 1
-            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            while (maxDim / sampleSize > MAX_DECODE_DIM) {
+            val rawMax = max(bounds.outWidth, bounds.outHeight)
+            while (rawMax / sampleSize > MAX_BULK_DECODE_DIM * 2) {
                 sampleSize *= 2
             }
 
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
-                inMutable = true
             }
-            BitmapFactory.decodeFile(file.absolutePath, opts)
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+            val argb = if (decoded.config == Bitmap.Config.ARGB_8888) {
+                decoded
+            } else {
+                decoded.copy(Bitmap.Config.ARGB_8888, false).also {
+                    decoded.recycle()
+                }
+            }
+
+            val w = argb.width
+            val h = argb.height
+            val maxSide = max(w, h)
+            val minSide = min(w, h)
+
+            val scale = when {
+                maxSide > MAX_BULK_PORTRAIT_DIM -> MAX_BULK_PORTRAIT_DIM.toFloat() / maxSide.toFloat()
+                minSide < MIN_BULK_PORTRAIT_DIM -> MIN_BULK_PORTRAIT_DIM.toFloat() / minSide.toFloat()
+                else -> 1f
+            }
+
+            if (scale == 1f) {
+                argb
+            } else {
+                val targetW = (w * scale).roundToInt().coerceAtLeast(1)
+                val targetH = (h * scale).roundToInt().coerceAtLeast(1)
+                val scaled = argb.scale(targetW, targetH, true)
+                if (scaled !== argb) {
+                    argb.recycle()
+                }
+                if (scaled.config == Bitmap.Config.ARGB_8888) {
+                    scaled
+                } else {
+                    scaled.copy(Bitmap.Config.ARGB_8888, false).also {
+                        scaled.recycle()
+                    }
+                }
+            }
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun detectLargestStaticFace(detector: FaceDetector, bitmap: Bitmap): Face? {
+        return try {
+            val faces = Tasks.await(detector.process(InputImage.fromBitmap(bitmap, 0)))
+            faces.maxByOrNull { it.boundingBox.width().toLong() * it.boundingBox.height().toLong() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun addPortraitBorder(source: Bitmap): Bitmap {
+        val padX = (source.width * PORTRAIT_BORDER_RATIO).roundToInt().coerceAtLeast(16)
+        val padY = (source.height * PORTRAIT_BORDER_RATIO).roundToInt().coerceAtLeast(16)
+        val out = createBitmap(source.width + padX * 2, source.height + padY * 2)
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.rgb(240, 240, 240))
+        canvas.drawBitmap(source, padX.toFloat(), padY.toFloat(), null)
+        return out
+    }
+
+    private fun alignOrCropFallback(bitmap: Bitmap, face: Face): Bitmap {
+        val aligned = faceAligner.align(bitmap, face)
+        if (aligned != null) {
+            return aligned.copy(Bitmap.Config.ARGB_8888, false)
+        }
+
+        val box = face.boundingBox
+        val centerX = (box.left + box.right) / 2f
+        val centerY = (box.top + box.bottom) / 2f
+        val halfSide = max(box.width(), box.height()) * FALLBACK_BOX_EXPAND / 2f
+
+        val bmpW = bitmap.width
+        val bmpH = bitmap.height
+        val left = (centerX - halfSide).roundToInt().coerceIn(0, (bmpW - 1).coerceAtLeast(0))
+        val top = (centerY - halfSide).roundToInt().coerceIn(0, (bmpH - 1).coerceAtLeast(0))
+        val right = (centerX + halfSide).roundToInt().coerceIn((left + 1).coerceAtMost(bmpW), bmpW)
+        val bottom = (centerY + halfSide).roundToInt().coerceIn((top + 1).coerceAtMost(bmpH), bmpH)
+
+        val cropW = (right - left).coerceAtLeast(1).coerceAtMost(bmpW - left)
+        val cropH = (bottom - top).coerceAtLeast(1).coerceAtMost(bmpH - top)
+        val cropped = Bitmap.createBitmap(bitmap, left, top, cropW, cropH)
+        val scaled = if (cropped.width == FaceAligner.TARGET_SIZE && cropped.height == FaceAligner.TARGET_SIZE) {
+            cropped
+        } else {
+            cropped.scale(FaceAligner.TARGET_SIZE, FaceAligner.TARGET_SIZE, true).also {
+                cropped.recycle()
+            }
+        }
+        return if (scaled.config == Bitmap.Config.ARGB_8888) {
+            scaled
+        } else {
+            scaled.copy(Bitmap.Config.ARGB_8888, false).also {
+                scaled.recycle()
+            }
         }
     }
 
@@ -539,8 +667,12 @@ class TeacherEnrollmentManager(
 
     companion object {
         private const val MIN_ENROLL_FACE_WIDTH_PX = 80
-        private const val MIN_BULK_FACE_WIDTH_PX = 48
-        private const val MIN_DETECT_SIDE_PX = 240
+        private const val MIN_BULK_FACE_WIDTH_PX = 24
+        private const val MIN_BULK_PORTRAIT_DIM = 360
+        private const val MAX_BULK_PORTRAIT_DIM = 1024
+        private const val MAX_BULK_DECODE_DIM = 1024
+        private const val PORTRAIT_BORDER_RATIO = 0.30f
+        private const val FALLBACK_BOX_EXPAND = 1.15f
         private const val WRONG_PERSON_SIMILARITY_CUTOFF = 0.30f
         private const val MAX_DECODE_DIM = 1280
     }
