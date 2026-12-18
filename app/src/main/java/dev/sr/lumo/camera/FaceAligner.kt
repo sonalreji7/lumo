@@ -86,7 +86,10 @@ class FaceAligner {
         }
     }
 
-    fun toUprightMirroredBitmap(imageProxy: ImageProxy): Bitmap {
+    fun toUprightMirroredBitmap(
+        imageProxy: ImageProxy,
+        mirrorHorizontally: Boolean = true
+    ): Bitmap {
         val rawBitmap = imageProxy.toBitmap()
         val rotation = imageProxy.imageInfo.rotationDegrees
 
@@ -109,7 +112,9 @@ class FaceAligner {
         uprightMatrix.reset()
         uprightMatrix.postTranslate(-rawBitmap.width / 2f, -rawBitmap.height / 2f)
         uprightMatrix.postRotate(rotation.toFloat())
-        uprightMatrix.postScale(-1f, 1f)
+        if (mirrorHorizontally) {
+            uprightMatrix.postScale(-1f, 1f)
+        }
         uprightMatrix.postTranslate(uprightWidth / 2f, uprightHeight / 2f)
 
         canvas.drawBitmap(rawBitmap, uprightMatrix, null)

@@ -86,6 +86,48 @@ class TeacherRepository(context: Context) {
         }
     }
 
+    fun saveThumbnail(teacherId: String, bitmap: Bitmap): String {
+        thumbnailsDir.mkdirs()
+        val thumbFile = File(thumbnailsDir, "$teacherId.jpg")
+        val scaled = if (bitmap.width == THUMBNAIL_SIZE_PX && bitmap.height == THUMBNAIL_SIZE_PX) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(bitmap, THUMBNAIL_SIZE_PX, THUMBNAIL_SIZE_PX, true)
+        }
+        try {
+            FileOutputStream(thumbFile).use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            }
+        } finally {
+            if (scaled !== bitmap) {
+                scaled.recycle()
+            }
+        }
+        return thumbFile.absolutePath
+    }
+
+    fun saveAll(profiles: List<TeacherProfile>): List<TeacherProfile> {
+        synchronized(repoLock) {
+            val merged = _teachers.value.toMutableList()
+            val indexById = HashMap<String, Int>(merged.size + profiles.size)
+            for (i in merged.indices) {
+                indexById[merged[i].id] = i
+            }
+            for (profile in profiles) {
+                val idx = indexById[profile.id]
+                if (idx != null) {
+                    merged[idx] = profile
+                } else {
+                    indexById[profile.id] = merged.size
+                    merged.add(profile)
+                }
+            }
+            writeTeachersAtomically(merged)
+            _teachers.value = merged
+            return merged
+        }
+    }
+
     fun deleteTeacher(id: String) {
         synchronized(repoLock) {
             val current = _teachers.value.filterNot { it.id == id }
@@ -97,6 +139,10 @@ class TeacherRepository(context: Context) {
                 thumbFile.delete()
             }
         }
+    }
+
+    private companion object {
+        const val THUMBNAIL_SIZE_PX = 128
     }
 
     private fun writeTeachersAtomically(list: List<TeacherProfile>) {

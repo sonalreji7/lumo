@@ -2,6 +2,7 @@ package dev.sr.lumo.data
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -10,15 +11,25 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.net.Uri
 import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import dev.sr.lumo.audio.InstantAudioPlayer
 import dev.sr.lumo.camera.FaceAligner
 import dev.sr.lumo.ml.FaceDetectorGate
+import dev.sr.lumo.ml.GenderEngine
 import dev.sr.lumo.ml.MobileFaceNetEngine
+import dev.sr.lumo.ml.VectorMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 
 data class EnrollmentDraft(
     val embeddings: List<List<Float>>,
@@ -29,14 +40,40 @@ data class EnrollmentDraft(
     val minSimilarityToFirst: Float?
 )
 
+@Serializable
+data class BulkFacultyEntry(
+    val id: String,
+    val rawName: String = "",
+    val firstName: String = "",
+    val honorific: String = "",
+    val role: String = "",
+    val department: String = "",
+    val imageFile: String = ""
+)
+
+data class BulkSkippedItem(
+    val id: String,
+    val rawName: String,
+    val reason: String
+)
+
+data class BulkImportReport(
+    val totalCount: Int,
+    val importedCount: Int,
+    val skippedCount: Int,
+    val skippedItems: List<BulkSkippedItem>
+)
+
 /**
- * Processes gallery photos or live camera snapshots into face embeddings using a dedicated
- * CPU XNNPACK [MobileFaceNetEngine] so enrollment never conflicts with the camera GPU delegate.
+ * Processes gallery photos, live camera snapshots, or bulk faculty ZIP packages into
+ * face embeddings using dedicated CPU XNNPACK engines so enrollment never conflicts
+ * with the camera GPU delegate.
  */
 class TeacherEnrollmentManager(
     context: Context,
     private val teacherRepository: TeacherRepository,
-    private val audioPlayer: InstantAudioPlayer
+    private val audioPlayer: InstantAudioPlayer,
+    private val vectorMatcher: VectorMatcher? = null
 ) {
 
     private val appContext = context.applicationContext
@@ -44,10 +81,18 @@ class TeacherEnrollmentManager(
     private val faceAligner = FaceAligner()
     private val cpuEngineMutex = Mutex()
     private var cpuFaceNetEngine: MobileFaceNetEngine? = null
+    private var cpuGenderEngine: GenderEngine? = null
+    private val bulkJson = Json { ignoreUnknownKeys = true }
 
     private fun getOrCreateCpuEngine(): MobileFaceNetEngine {
         return cpuFaceNetEngine ?: MobileFaceNetEngine(appContext, useGpu = false).also {
             cpuFaceNetEngine = it
+        }
+    }
+
+    private fun getOrCreateCpuGenderEngine(): GenderEngine {
+        return cpuGenderEngine ?: GenderEngine(appContext, useGpu = false).also {
+            cpuGenderEngine = it
         }
     }
 
@@ -164,12 +209,200 @@ class TeacherEnrollmentManager(
         }
     }
 
+    suspend fun importBulkZip(
+        zipUri: Uri,
+        onProgress: (processed: Int, total: Int, imported: Int, skipped: Int) -> Unit
+    ): BulkImportReport = withContext(Dispatchers.IO) {
+        val tmpDir = File(appContext.cacheDir, "bulk_import_${System.currentTimeMillis()}").apply {
+            mkdirs()
+        }
+        try {
+            val inputStream = appContext.contentResolver.openInputStream(zipUri)
+                ?: error("Unable to open selected ZIP file")
+            val canonicalRoot = tmpDir.canonicalPath
+            var facultyJsonFile: File? = null
+
+            ZipInputStream(BufferedInputStream(inputStream)).use { zipIn ->
+                var entry: ZipEntry? = zipIn.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        val normalizedName = entry.name.trimStart('/')
+                        val isMetadata = normalizedName == "faculty.json"
+                        val isImage = normalizedName.startsWith("images/")
+                        if (isMetadata || isImage) {
+                            val outFile = File(tmpDir, normalizedName)
+                            if (outFile.canonicalPath.startsWith(canonicalRoot)) {
+                                outFile.parentFile?.mkdirs()
+                                FileOutputStream(outFile).use { out ->
+                                    zipIn.copyTo(out)
+                                }
+                                if (isMetadata) {
+                                    facultyJsonFile = outFile
+                                }
+                            }
+                        }
+                    }
+                    zipIn.closeEntry()
+                    entry = zipIn.nextEntry
+                }
+            }
+
+            val jsonFile = facultyJsonFile
+                ?: error("ZIP is missing faculty.json")
+            val entries = bulkJson.decodeFromString<List<BulkFacultyEntry>>(jsonFile.readText())
+            val total = entries.size
+            var processed = 0
+            val importedProfiles = ArrayList<TeacherProfile>(total)
+            val skippedItems = mutableListOf<BulkSkippedItem>()
+
+            onProgress(0, total, 0, 0)
+
+            cpuEngineMutex.withLock {
+                val faceNet = getOrCreateCpuEngine()
+                val genderEngine = getOrCreateCpuGenderEngine()
+
+                for (entry in entries) {
+                    val labelName = entry.rawName.ifBlank { entry.firstName }.ifBlank { entry.id }
+                    val relImage = entry.imageFile.trimStart('/')
+                    val imgFile = if (relImage.isNotBlank()) File(tmpDir, relImage) else null
+
+                    if (imgFile == null || !imgFile.isFile || !imgFile.canonicalPath.startsWith(canonicalRoot)) {
+                        skippedItems.add(
+                            BulkSkippedItem(entry.id, labelName, "Missing image file (${entry.imageFile})")
+                        )
+                        processed++
+                        onProgress(processed, total, importedProfiles.size, skippedItems.size)
+                        continue
+                    }
+
+                    val decoded = decodeFileSafely(imgFile)
+                    if (decoded == null) {
+                        skippedItems.add(
+                            BulkSkippedItem(entry.id, labelName, "Corrupt or unreadable image")
+                        )
+                        processed++
+                        onProgress(processed, total, importedProfiles.size, skippedItems.size)
+                        continue
+                    }
+
+                    val detectBitmap = if (decoded.width < MIN_DETECT_SIDE_PX || decoded.height < MIN_DETECT_SIDE_PX) {
+                        decoded.scale(decoded.width * 2, decoded.height * 2, true)
+                    } else {
+                        decoded
+                    }
+
+                    try {
+                        val face = faceDetectorGate.detectLargestFace(detectBitmap)
+                        if (face == null) {
+                            skippedItems.add(
+                                BulkSkippedItem(entry.id, labelName, "No face detected")
+                            )
+                            continue
+                        }
+                        if (face.boundingBox.width() < MIN_BULK_FACE_WIDTH_PX) {
+                            skippedItems.add(
+                                BulkSkippedItem(
+                                    entry.id,
+                                    labelName,
+                                    "Face too small (${face.boundingBox.width()}px < ${MIN_BULK_FACE_WIDTH_PX}px)"
+                                )
+                            )
+                            continue
+                        }
+
+                        val aligned = faceAligner.align(detectBitmap, face)
+                        if (aligned == null) {
+                            skippedItems.add(
+                                BulkSkippedItem(entry.id, labelName, "Missing facial landmarks for alignment")
+                            )
+                            continue
+                        }
+
+                        val alignedCopy = aligned.copy(Bitmap.Config.ARGB_8888, false)
+                        val flipped = flipHorizontal(alignedCopy)
+                        val brighter = adjustBrightness(alignedCopy, 1.15f)
+                        val darker = adjustBrightness(alignedCopy, 0.85f)
+
+                        val embeddings = listOf(
+                            faceNet.getEmbedding(alignedCopy).toList(),
+                            faceNet.getEmbedding(flipped).toList(),
+                            faceNet.getEmbedding(brighter).toList(),
+                            faceNet.getEmbedding(darker).toList()
+                        )
+
+                        flipped.recycle()
+                        brighter.recycle()
+                        darker.recycle()
+
+                        val resolvedHonorific = when {
+                            entry.honorific.equals("Sir", ignoreCase = true) -> "Sir"
+                            entry.honorific.equals("Ma'am", ignoreCase = true) -> "Ma'am"
+                            entry.honorific.equals("AUTO", ignoreCase = true) -> {
+                                val crop96 = faceAligner.extractGenderCrop96(detectBitmap, face.boundingBox)
+                                val genderResult = genderEngine.classify(crop96)
+                                if (crop96 !== detectBitmap) crop96.recycle()
+                                if (genderResult.gender == "M") "Sir" else "Ma'am"
+                            }
+                            else -> ""
+                        }
+
+                        val baseFirst = entry.firstName.trim()
+                            .ifEmpty { entry.rawName.trim() }
+                            .ifEmpty { entry.id }
+                        val greetingName = if (resolvedHonorific.isNotBlank()) {
+                            "$baseFirst $resolvedHonorific"
+                        } else {
+                            baseFirst
+                        }
+
+                        val thumbPath = teacherRepository.saveThumbnail(entry.id, alignedCopy)
+                        alignedCopy.recycle()
+
+                        importedProfiles.add(
+                            TeacherProfile(
+                                id = entry.id,
+                                displayName = greetingName,
+                                spokenName = greetingName,
+                                thumbnailPath = thumbPath,
+                                embeddings = embeddings,
+                                honorific = resolvedHonorific,
+                                department = entry.department.trim()
+                            )
+                        )
+                    } finally {
+                        if (detectBitmap !== decoded) {
+                            detectBitmap.recycle()
+                        }
+                        decoded.recycle()
+                        processed++
+                        onProgress(processed, total, importedProfiles.size, skippedItems.size)
+                    }
+                }
+            }
+
+            val allTeachers = teacherRepository.saveAll(importedProfiles)
+            vectorMatcher?.updateGallery(allTeachers)
+            audioPlayer.enqueueBackgroundBaking(allTeachers)
+
+            BulkImportReport(
+                totalCount = total,
+                importedCount = importedProfiles.size,
+                skippedCount = skippedItems.size,
+                skippedItems = skippedItems
+            )
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
     suspend fun saveTeacher(
         existingTeacher: TeacherProfile?,
         displayName: String,
         spokenName: String,
         newEmbeddings: List<List<Float>>,
-        thumbnailBitmap: Bitmap?
+        thumbnailBitmap: Bitmap?,
+        honorific: String = existingTeacher?.honorific.orEmpty(),
+        department: String = existingTeacher?.department.orEmpty()
     ): TeacherProfile = withContext(Dispatchers.IO) {
         val cleanDisplay = displayName.trim()
         val cleanSpoken = spokenName.trim().ifEmpty { cleanDisplay }
@@ -180,7 +413,9 @@ class TeacherEnrollmentManager(
             displayName = cleanDisplay,
             spokenName = cleanSpoken,
             thumbnailPath = existingTeacher?.thumbnailPath.orEmpty(),
-            embeddings = mergedEmbeddings
+            embeddings = mergedEmbeddings,
+            honorific = honorific,
+            department = department
         )
         val saved = teacherRepository.saveTeacher(profile, thumbnailBitmap)
         audioPlayer.bakeAndLoadTeacher(saved.id, saved.spokenName)
@@ -210,6 +445,8 @@ class TeacherEnrollmentManager(
         faceDetectorGate.close()
         cpuFaceNetEngine?.close()
         cpuFaceNetEngine = null
+        cpuGenderEngine?.close()
+        cpuGenderEngine = null
     }
 
     private fun generateUniqueId(displayName: String): String {
@@ -225,6 +462,29 @@ class TeacherEnrollmentManager(
             suffix++
         }
         return "${base}_$suffix"
+    }
+
+    private fun decodeFileSafely(file: File): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sampleSize = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim / sampleSize > MAX_DECODE_DIM) {
+                sampleSize *= 2
+            }
+
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inMutable = true
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun decodeBitmapWithExif(uri: Uri): Bitmap? {
@@ -279,6 +539,8 @@ class TeacherEnrollmentManager(
 
     companion object {
         private const val MIN_ENROLL_FACE_WIDTH_PX = 80
+        private const val MIN_BULK_FACE_WIDTH_PX = 48
+        private const val MIN_DETECT_SIDE_PX = 240
         private const val WRONG_PERSON_SIMILARITY_CUTOFF = 0.30f
         private const val MAX_DECODE_DIM = 1280
     }

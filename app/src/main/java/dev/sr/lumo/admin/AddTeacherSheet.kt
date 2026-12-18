@@ -7,11 +7,11 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -59,6 +59,7 @@ private val SheetSurface = Color(0xFF0E1420)
 private val SheetBorder = Color(0x405CE1E6)
 private val AccentCyan = Color(0xFF5CE1E6)
 private val DarkBg = Color(0xFF060910)
+private val HonorificSuffixRegex = Regex("""\s+(Sir|Ma'am)$""", RegexOption.IGNORE_CASE)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,7 +73,8 @@ fun AddTeacherSheet(
         displayName: String,
         spokenName: String,
         newEmbeddings: List<List<Float>>,
-        thumbnailBitmap: Bitmap?
+        thumbnailBitmap: Bitmap?,
+        honorific: String
     ) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -84,6 +86,9 @@ fun AddTeacherSheet(
     }
     var spokenName by remember(editingTeacher) {
         mutableStateOf(editingTeacher?.spokenName.orEmpty())
+    }
+    var selectedHonorific by remember(editingTeacher) {
+        mutableStateOf(inferInitialHonorific(editingTeacher))
     }
     var spokenNameTouched by remember(editingTeacher) {
         mutableStateOf(
@@ -143,6 +148,55 @@ fun AddTeacherSheet(
                 colors = textFieldColors(),
                 modifier = Modifier.fillMaxWidth()
             )
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Honorific",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color(0xFF94A3B8)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val chips = listOf(
+                        "Sir" to "Sir",
+                        "Ma'am" to "Ma'am",
+                        "" to "None"
+                    )
+                    chips.forEach { (value, label) ->
+                        val isSelected = selectedHonorific.equals(value, ignoreCase = true)
+                        OutlinedButton(
+                            onClick = {
+                                selectedHonorific = value
+                                displayName = applyHonorific(displayName, value)
+                                val baseSpoken = spokenName.ifBlank { displayName }
+                                spokenName = applyHonorific(baseSpoken, value)
+                            },
+                            enabled = !isSaving,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isSelected) AccentCyan else SheetBorder
+                            ),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (isSelected) Color(0x285CE1E6) else Color.Transparent,
+                                contentColor = if (isSelected) AccentCyan else Color(0xFFCBD5E1)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -313,7 +367,8 @@ fun AddTeacherSheet(
                             displayName.trim(),
                             spokenName.trim().ifEmpty { displayName.trim() },
                             draft?.embeddings.orEmpty(),
-                            draft?.thumbnailBitmap
+                            draft?.thumbnailBitmap,
+                            selectedHonorific
                         )
                     },
                     enabled = canSave,
@@ -337,6 +392,24 @@ fun AddTeacherSheet(
             }
         }
     }
+}
+
+private fun inferInitialHonorific(teacher: TeacherProfile?): String {
+    if (teacher == null) return ""
+    if (teacher.honorific.equals("Sir", ignoreCase = true)) return "Sir"
+    if (teacher.honorific.equals("Ma'am", ignoreCase = true)) return "Ma'am"
+    val trimmed = teacher.displayName.trim()
+    return when {
+        trimmed.endsWith(" Sir", ignoreCase = true) -> "Sir"
+        trimmed.endsWith(" Ma'am", ignoreCase = true) -> "Ma'am"
+        else -> ""
+    }
+}
+
+private fun applyHonorific(name: String, newHonorific: String): String {
+    val base = name.trim().replace(HonorificSuffixRegex, "").trim()
+    if (base.isEmpty()) return ""
+    return if (newHonorific.isEmpty()) base else "$base $newHonorific"
 }
 
 @Composable

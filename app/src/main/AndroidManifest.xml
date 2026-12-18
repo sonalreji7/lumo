@@ -8,6 +8,9 @@
     <uses-feature
         android:name="android.hardware.camera.front"
         android:required="true" />
+    <uses-feature
+        android:name="android.hardware.usb.host"
+        android:required="false" />
     <uses-permission android:name="android.permission.CAMERA" />
 
     <application

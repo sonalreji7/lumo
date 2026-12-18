@@ -8,5 +8,7 @@ data class TeacherProfile(
     val displayName: String,
     val spokenName: String,
     val thumbnailPath: String,
-    val embeddings: List<List<Float>>
+    val embeddings: List<List<Float>>,
+    val honorific: String = "",
+    val department: String = ""
 )

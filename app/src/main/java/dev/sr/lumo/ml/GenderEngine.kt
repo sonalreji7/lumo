@@ -20,7 +20,10 @@ data class GenderResult(
  * TFLite inference engine for InsightFace gender/age (`models/genderage.tflite`).
  * Expects a 96x96 RGB bitmap in raw [0, 255] float range (no scaling).
  */
-class GenderEngine(context: Context) {
+class GenderEngine(
+    context: Context,
+    useGpu: Boolean = true
+) {
 
     private var gpuDelegate: GpuDelegate? = null
     private val interpreter: Interpreter
@@ -33,16 +36,24 @@ class GenderEngine(context: Context) {
 
     init {
         val modelBuffer = FileUtil.loadMappedFile(context, MODEL_PATH)
-        interpreter = try {
-            val delegate = GpuDelegate()
-            gpuDelegate = delegate
-            val gpuOptions = Interpreter.Options().apply {
-                addDelegate(delegate)
+        interpreter = if (useGpu) {
+            try {
+                val delegate = GpuDelegate()
+                gpuDelegate = delegate
+                val gpuOptions = Interpreter.Options().apply {
+                    addDelegate(delegate)
+                }
+                Interpreter(modelBuffer, gpuOptions)
+            } catch (_: Throwable) {
+                gpuDelegate?.close()
+                gpuDelegate = null
+                val cpuOptions = Interpreter.Options().apply {
+                    setNumThreads(4)
+                    setUseXNNPACK(true)
+                }
+                Interpreter(modelBuffer, cpuOptions)
             }
-            Interpreter(modelBuffer, gpuOptions)
-        } catch (_: Throwable) {
-            gpuDelegate?.close()
-            gpuDelegate = null
+        } else {
             val cpuOptions = Interpreter.Options().apply {
                 setNumThreads(4)
                 setUseXNNPACK(true)

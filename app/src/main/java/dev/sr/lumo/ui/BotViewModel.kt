@@ -14,6 +14,7 @@ import dev.sr.lumo.camera.CameraController
 import dev.sr.lumo.camera.FaceAligner
 import dev.sr.lumo.data.AppSettings
 import dev.sr.lumo.data.BackupManager
+import dev.sr.lumo.data.BulkImportReport
 import dev.sr.lumo.data.EnrollmentDraft
 import dev.sr.lumo.data.SettingsStore
 import dev.sr.lumo.data.TeacherEnrollmentManager
@@ -40,9 +41,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+data class BulkImportProgress(
+    val processed: Int,
+    val total: Int,
+    val imported: Int,
+    val skipped: Int
+)
 
 data class BotUiState(
     val alignedFace: Bitmap? = null,
@@ -68,8 +77,12 @@ data class BotUiState(
     val isAdminOpen: Boolean = false,
     val isAdminBusy: Boolean = false,
     val adminStatusMessage: String? = null,
+    val voiceCacheProgress: Pair<Int, Int> = 0 to 0,
+    val bulkImportProgress: BulkImportProgress? = null,
+    val bulkImportReport: BulkImportReport? = null,
     val statusLabel: String = "Scanning",
     val isFaceDetected: Boolean = false,
+    val cameraStatusMessage: String? = null,
     val cameraError: String? = null
 )
 
@@ -92,7 +105,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     private val enrollmentManager = TeacherEnrollmentManager(
         context = appContext,
         teacherRepository = teacherRepository,
-        audioPlayer = audioPlayer
+        audioPlayer = audioPlayer,
+        vectorMatcher = vectorMatcher
     )
     private val backupManager = BackupManager(
         context = appContext,
@@ -111,6 +125,9 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     private val isAdminPanelOpen = AtomicBoolean(false)
     private val pendingLiveCaptureRef = AtomicReference<CompletableDeferred<Bitmap?>?>(null)
     private val enrolledTeachersRef = AtomicReference<List<TeacherProfile>>(emptyList())
+    private var lifecycleOwnerRef: WeakReference<LifecycleOwner>? = null
+    @Volatile
+    private var mirrorCameraEnabled = true
     @Volatile
     private var lastPreviewUpdateMs = 0L
     @Volatile
@@ -120,6 +137,7 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     init {
         val initialSettings = settingsStore.getSettings()
         faceDetectorGate.minFaceWidthRatio = initialSettings.minFaceWidthRatio
+        mirrorCameraEnabled = initialSettings.mirrorCamera
         synchronized(decisionLock) {
             greetingDecisionEngine.updateCooldowns(
                 teacherMs = initialSettings.teacherCooldownSec * 1000L,
@@ -132,6 +150,7 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             teacherRepository.teachers.collect { list ->
                 enrolledTeachersRef.set(list)
+                vectorMatcher.updateGallery(list)
                 _uiState.update { state ->
                     state.copy(
                         teachers = list,
@@ -141,16 +160,31 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        viewModelScope.launch {
+            audioPlayer.bakingProgress.collect { progress ->
+                _uiState.update { it.copy(voiceCacheProgress = progress) }
+            }
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
-            teacherRepository.loadAll()
+            val loaded = teacherRepository.loadAll()
+            vectorMatcher.updateGallery(loaded)
+            if (loaded.isNotEmpty()) {
+                audioPlayer.enqueueBackgroundBaking(loaded)
+            }
         }
     }
 
     fun startCamera(lifecycleOwner: LifecycleOwner) {
-        _uiState.update { it.copy(cameraError = null) }
+        lifecycleOwnerRef = WeakReference(lifecycleOwner)
+        _uiState.update { it.copy(cameraError = null, cameraStatusMessage = null) }
         cameraController.start(
             lifecycleOwner = lifecycleOwner,
+            cameraSource = _uiState.value.settings.cameraSource,
             onFrame = ::processFrame,
+            onStatusMessage = { statusMsg ->
+                _uiState.update { it.copy(cameraStatusMessage = statusMsg) }
+            },
             onError = { throwable ->
                 _uiState.update {
                     it.copy(
@@ -235,6 +269,26 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(settings = updated) }
     }
 
+    fun updateCameraSource(source: String) {
+        val updated = settingsStore.setCameraSource(source)
+        _uiState.update {
+            it.copy(
+                settings = updated,
+                cameraStatusMessage = null,
+                cameraError = null
+            )
+        }
+        lifecycleOwnerRef?.get()?.let { owner ->
+            cameraController.rebind(owner, updated.cameraSource)
+        }
+    }
+
+    fun updateMirrorCamera(mirror: Boolean) {
+        val updated = settingsStore.setMirrorCamera(mirror)
+        mirrorCameraEnabled = updated.mirrorCamera
+        _uiState.update { it.copy(settings = updated) }
+    }
+
     fun speakVoicePreview(spokenName: String) {
         audioPlayer.speakPreview(spokenName)
     }
@@ -254,6 +308,7 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         spokenName: String,
         newEmbeddings: List<List<Float>>,
         thumbnailBitmap: Bitmap?,
+        honorific: String = existingTeacher?.honorific.orEmpty(),
         onComplete: () -> Unit
     ) {
         viewModelScope.launch {
@@ -263,7 +318,8 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                 displayName = displayName,
                 spokenName = spokenName,
                 newEmbeddings = newEmbeddings,
-                thumbnailBitmap = thumbnailBitmap
+                thumbnailBitmap = thumbnailBitmap,
+                honorific = honorific
             )
             synchronized(decisionLock) {
                 greetingDecisionEngine.resetTeacherCooldown(saved.id)
@@ -330,12 +386,72 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
             synchronized(decisionLock) {
                 greetingDecisionEngine.resetCooldowns()
             }
+            val currentTeachers = teacherRepository.teachers.value
+            vectorMatcher.updateGallery(currentTeachers)
+            if (currentTeachers.isNotEmpty()) {
+                audioPlayer.enqueueBackgroundBaking(currentTeachers)
+            }
             val msg = result.fold(
                 onSuccess = { count -> "Imported $count files from backup ZIP." },
                 onFailure = { err -> "Import failed: ${err.localizedMessage ?: "Unknown error"}" }
             )
             _uiState.update { it.copy(isAdminBusy = false, adminStatusMessage = msg) }
         }
+    }
+
+    fun bulkImportFacultyZip(zipUri: Uri) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isAdminBusy = true,
+                    adminStatusMessage = null,
+                    bulkImportReport = null,
+                    bulkImportProgress = BulkImportProgress(0, 0, 0, 0)
+                )
+            }
+            val outcome = runCatching {
+                enrollmentManager.importBulkZip(zipUri) { processed, total, imported, skipped ->
+                    _uiState.update {
+                        it.copy(
+                            bulkImportProgress = BulkImportProgress(
+                                processed = processed,
+                                total = total,
+                                imported = imported,
+                                skipped = skipped
+                            )
+                        )
+                    }
+                }
+            }
+            synchronized(decisionLock) {
+                greetingDecisionEngine.resetCooldowns()
+            }
+            outcome.fold(
+                onSuccess = { report ->
+                    _uiState.update {
+                        it.copy(
+                            isAdminBusy = false,
+                            bulkImportProgress = null,
+                            bulkImportReport = report,
+                            adminStatusMessage = "Bulk import complete: ${report.importedCount} imported, ${report.skippedCount} skipped."
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isAdminBusy = false,
+                            bulkImportProgress = null,
+                            adminStatusMessage = "Bulk import failed: ${err.localizedMessage ?: "Unknown error"}"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun dismissBulkImportReport() {
+        _uiState.update { it.copy(bulkImportReport = null) }
     }
 
     fun clearAdminStatus() {
@@ -366,7 +482,10 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
                 ensureEnginesInitialized()?.first?.delegateType
             } ?: return
 
-            val uprightMirrored = faceAligner.toUprightMirroredBitmap(imageProxy)
+            val uprightMirrored = faceAligner.toUprightMirroredBitmap(
+                imageProxy = imageProxy,
+                mirrorHorizontally = mirrorCameraEnabled
+            )
             pendingLiveCaptureRef.getAndSet(null)?.complete(
                 uprightMirrored.copy(Bitmap.Config.ARGB_8888, false)
             )
@@ -685,7 +804,7 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         val nowElapsed = SystemClock.elapsedRealtime()
         return when (decision) {
             is GreetingEvent.Greet -> {
-                audioPlayer.play(decision.audioKey)
+                audioPlayer.play(decision.audioKey, decision.displayText)
                 greetHoldUntilMs = nowElapsed + GREET_HOLD_MS
                 greetHoldJob?.cancel()
                 greetHoldJob = viewModelScope.launch {

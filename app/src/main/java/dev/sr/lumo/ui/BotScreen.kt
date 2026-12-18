@@ -17,6 +17,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -35,11 +36,13 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -198,14 +201,22 @@ fun BotScreen(
                 teachers = uiState.teachers,
                 isBusy = uiState.isAdminBusy,
                 statusMessage = uiState.adminStatusMessage,
+                cameraStatusMessage = uiState.cameraStatusMessage,
+                voiceCacheProgress = uiState.voiceCacheProgress,
+                bulkImportProgress = uiState.bulkImportProgress,
+                bulkImportReport = uiState.bulkImportReport,
                 onDismissStatus = viewModel::clearAdminStatus,
+                onDismissBulkImportReport = viewModel::dismissBulkImportReport,
                 onTeacherCooldownChange = viewModel::updateTeacherCooldownSec,
                 onGuestCooldownChange = viewModel::updateGuestCooldownSec,
                 onMatchThresholdChange = viewModel::updateMatchThreshold,
                 onMinFaceWidthRatioChange = viewModel::updateMinFaceWidthRatio,
                 onShowDebugHudChange = viewModel::updateShowDebugHud,
+                onCameraSourceChange = viewModel::updateCameraSource,
+                onMirrorCameraChange = viewModel::updateMirrorCamera,
                 onExportZip = viewModel::exportBackup,
                 onImportZip = viewModel::importBackup,
+                onBulkImportZip = viewModel::bulkImportFacultyZip,
                 onTestVoice = viewModel::speakVoicePreview,
                 onProcessPhotos = viewModel::processSelectedPhotos,
                 onSnapLiveFrame = viewModel::captureAndProcessLiveFrame,
@@ -237,11 +248,24 @@ fun BotContent(
     onOpenAdminPin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(LumoBackground)
     ) {
+        val baseSize = minOf(maxWidth, maxHeight)
+        val scale = (baseSize / 400.dp).coerceIn(0.75f, 2.2f)
+        val faceWidth = (baseSize * 0.74f).coerceIn(220.dp, 560.dp)
+        val faceHeight = (faceWidth * 0.62f).coerceAtMost(maxHeight * 0.54f)
+        val greetEvent = uiState.greetingEvent as? GreetingEvent.Greet
+        val isCompactHeight = maxHeight < 500.dp
+
+        val faceVerticalShift by animateDpAsState(
+            targetValue = if (isCompactHeight && greetEvent != null) -18.dp else 0.dp,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "FaceVerticalShift"
+        )
+
         BotFace(
             isFaceDetected = uiState.isFaceDetected,
             isSpeaking = uiState.isSpeaking,
@@ -250,6 +274,9 @@ fun BotContent(
             greetingEvent = uiState.greetingEvent,
             modifier = Modifier
                 .align(Alignment.Center)
+                .offset(y = faceVerticalShift)
+                .width(faceWidth)
+                .height(faceHeight)
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
@@ -264,20 +291,25 @@ fun BotContent(
                 }
         )
 
-        val greetEvent = uiState.greetingEvent as? GreetingEvent.Greet
+        val bannerGap = (14.dp * scale).coerceIn(8.dp, 28.dp)
+        val bannerTopOffset = (maxHeight / 2f) + (faceHeight / 2f) + faceVerticalShift + bannerGap
+        val greetingFontSize = (28f * scale).coerceIn(22f, 48f).sp
+        val greetingLineHeight = (34f * scale).coerceIn(26f, 56f).sp
+
         AnimatedVisibility(
             visible = greetEvent != null,
             enter = fadeIn(tween(240)) + slideInVertically(tween(260, easing = FastOutSlowInEasing)) { it / 3 },
             exit = fadeOut(tween(240)),
             modifier = Modifier
-                .align(Alignment.Center)
-                .padding(top = 282.dp, start = 24.dp, end = 24.dp)
+                .align(Alignment.TopCenter)
+                .padding(top = bannerTopOffset, start = 24.dp, end = 24.dp)
         ) {
             greetEvent?.let { greet ->
                 Text(
                     text = greet.displayText,
                     color = if (greet.isTeacher) EyeTeacherGreen else EyeCyanActive,
-                    fontSize = 30.sp,
+                    fontSize = greetingFontSize,
+                    lineHeight = greetingLineHeight,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center
                 )
@@ -296,13 +328,13 @@ fun BotContent(
             Text(
                 text = "LUMO",
                 color = EyeCyan.copy(alpha = 0.24f),
-                fontSize = 12.sp,
+                fontSize = (12f * scale).coerceIn(11f, 16f).sp,
                 fontWeight = FontWeight.Medium,
                 letterSpacing = 6.sp,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .safeDrawingPadding()
-                    .padding(bottom = 24.dp)
+                    .padding(bottom = if (isCompactHeight) 10.dp else 24.dp)
             )
         } else {
             CameraPermissionOverlay(
@@ -528,19 +560,19 @@ private fun BotFace(
         }
     }
 
-    Canvas(
-        modifier = modifier
-            .width(320.dp)
-            .height(220.dp)
-    ) {
+    Canvas(modifier = modifier) {
+        val uiScale = (size.width / 320.dp.toPx()).coerceAtLeast(0.5f)
         val eyeWidth = size.width * 0.25f * focusScale
         val baseEyeHeight = size.height * 0.45f * focusScale
         val eyeHeight = (baseEyeHeight * blinkScaleY.value).coerceAtLeast(8f)
         val corner = CornerRadius(eyeWidth / 2f, eyeWidth / 2f)
 
-        val eyeCenterY = size.height * 0.40f + gazeOffsetY
-        val leftCenterX = size.width * 0.29f + gazeOffsetX
-        val rightCenterX = size.width * 0.71f + gazeOffsetX
+        val scaledGazeX = gazeOffsetX * uiScale
+        val scaledGazeY = gazeOffsetY * uiScale
+
+        val eyeCenterY = size.height * 0.40f + scaledGazeY
+        val leftCenterX = size.width * 0.29f + scaledGazeX
+        val rightCenterX = size.width * 0.71f + scaledGazeX
 
         val glowAlpha = when {
             isGreeting -> 0.56f
@@ -638,13 +670,13 @@ private fun BotFace(
         }
 
         // 2. Cute Animated Companion Mouth
-        val mouthCenterX = size.width * 0.50f + gazeOffsetX * 0.45f
-        val mouthCenterY = size.height * 0.78f + gazeOffsetY * 0.35f
+        val mouthCenterX = size.width * 0.50f + scaledGazeX * 0.45f
+        val mouthCenterY = size.height * 0.78f + scaledGazeY * 0.35f
 
         when {
             greetMouthProgress > 0.15f -> {
                 // Happy open D-grin when Greet is active; oscillates height/width smoothly while speaking
-                val mouthScale = greetMouthProgress
+                val mouthScale = greetMouthProgress * uiScale
                 val speakFactor = speakingWeight * speakPulse
                 val mouthHalfW = (30.dp.toPx() - 4.dp.toPx() * speakFactor) * mouthScale
                 val mouthDepth = (18.dp.toPx() + 14.dp.toPx() * speakFactor) * mouthScale
@@ -670,28 +702,32 @@ private fun BotFace(
                 drawPath(
                     path = grinPath,
                     color = eyeColor,
-                    style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    style = Stroke(
+                        width = 4.dp.toPx() * uiScale,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
                 )
             }
 
             verifyingMouthProgress > 0.2f -> {
                 // Small curious "o" attentive mouth while verifying
-                val oWidth = 14.dp.toPx() * verifyingMouthProgress
-                val oHeight = 17.dp.toPx() * verifyingMouthProgress
+                val oWidth = 14.dp.toPx() * verifyingMouthProgress * uiScale
+                val oHeight = 17.dp.toPx() * verifyingMouthProgress * uiScale
                 drawRoundRect(
                     color = eyeColor.copy(alpha = 0.92f),
                     topLeft = Offset(mouthCenterX - oWidth / 2f, mouthCenterY - oHeight / 2f),
                     size = Size(oWidth, oHeight),
                     cornerRadius = CornerRadius(oWidth / 2f, oWidth / 2f),
-                    style = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round)
+                    style = Stroke(width = 4.5.dp.toPx() * uiScale, cap = StrokeCap.Round)
                 )
             }
 
             else -> {
                 // Cute gentle curved smile in Idle with subtle breathing motion
-                val breathDelta = (idleBreathScale - 1.0f) * 80f
-                val smileHalfW = 20.dp.toPx() + breathDelta * 0.4f
-                val smileDip = 9.dp.toPx() + breathDelta * 0.5f
+                val breathDelta = (idleBreathScale - 1.0f) * 80f * uiScale
+                val smileHalfW = 20.dp.toPx() * uiScale + breathDelta * 0.4f
+                val smileDip = 9.dp.toPx() * uiScale + breathDelta * 0.5f
                 val smilePath = Path().apply {
                     moveTo(mouthCenterX - smileHalfW, mouthCenterY - smileDip * 0.25f)
                     quadraticTo(
@@ -704,7 +740,7 @@ private fun BotFace(
                 drawPath(
                     path = smilePath,
                     color = eyeColor.copy(alpha = 0.88f),
-                    style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round)
+                    style = Stroke(width = 5.dp.toPx() * uiScale, cap = StrokeCap.Round)
                 )
             }
         }

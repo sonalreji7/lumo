@@ -9,7 +9,9 @@ data class AppSettings(
     val showDebugHud: Boolean = SettingsStore.DEFAULT_SHOW_DEBUG_HUD,
     val adminPin: String = SettingsStore.DEFAULT_ADMIN_PIN,
     val matchThreshold: Float = SettingsStore.DEFAULT_MATCH_THRESHOLD,
-    val minFaceWidthRatio: Float = SettingsStore.DEFAULT_MIN_FACE_WIDTH_RATIO
+    val minFaceWidthRatio: Float = SettingsStore.DEFAULT_MIN_FACE_WIDTH_RATIO,
+    val cameraSource: String = SettingsStore.DEFAULT_CAMERA_SOURCE,
+    val mirrorCamera: Boolean = SettingsStore.DEFAULT_MIRROR_CAMERA
 )
 
 class SettingsStore(context: Context) {
@@ -31,7 +33,11 @@ class SettingsStore(context: Context) {
         matchThreshold = prefs.getFloat(KEY_MATCH_THRESHOLD, DEFAULT_MATCH_THRESHOLD)
             .coerceIn(0.35f, 0.75f),
         minFaceWidthRatio = prefs.getFloat(KEY_MIN_FACE_WIDTH_RATIO, DEFAULT_MIN_FACE_WIDTH_RATIO)
-            .coerceIn(0.08f, 0.28f)
+            .coerceIn(0.08f, 0.28f),
+        cameraSource = prefs.getString(KEY_CAMERA_SOURCE, DEFAULT_CAMERA_SOURCE)
+            ?.takeIf { it == CAMERA_SOURCE_FRONT || it == CAMERA_SOURCE_BACK || it == CAMERA_SOURCE_EXTERNAL }
+            ?: DEFAULT_CAMERA_SOURCE,
+        mirrorCamera = prefs.getBoolean(KEY_MIRROR_CAMERA, DEFAULT_MIRROR_CAMERA)
     )
 
     fun setTeacherCooldownSec(seconds: Int): AppSettings {
@@ -70,6 +76,21 @@ class SettingsStore(context: Context) {
         return getSettings()
     }
 
+    fun setCameraSource(source: String): AppSettings {
+        val normalized = when (source) {
+            CAMERA_SOURCE_BACK -> CAMERA_SOURCE_BACK
+            CAMERA_SOURCE_EXTERNAL -> CAMERA_SOURCE_EXTERNAL
+            else -> CAMERA_SOURCE_FRONT
+        }
+        prefs.edit { putString(KEY_CAMERA_SOURCE, normalized) }
+        return getSettings()
+    }
+
+    fun setMirrorCamera(mirror: Boolean): AppSettings {
+        prefs.edit { putBoolean(KEY_MIRROR_CAMERA, mirror) }
+        return getSettings()
+    }
+
     companion object {
         private const val PREFS_NAME = "lumo_settings"
         private const val KEY_TEACHER_COOLDOWN_SEC = "teacher_cooldown_sec"
@@ -78,6 +99,12 @@ class SettingsStore(context: Context) {
         private const val KEY_ADMIN_PIN = "admin_pin"
         private const val KEY_MATCH_THRESHOLD = "match_threshold"
         private const val KEY_MIN_FACE_WIDTH_RATIO = "min_face_width_ratio"
+        private const val KEY_CAMERA_SOURCE = "camera_source"
+        private const val KEY_MIRROR_CAMERA = "mirror_camera"
+
+        const val CAMERA_SOURCE_FRONT = "FRONT"
+        const val CAMERA_SOURCE_BACK = "BACK"
+        const val CAMERA_SOURCE_EXTERNAL = "EXTERNAL"
 
         const val DEFAULT_TEACHER_COOLDOWN_SEC = 10
         const val DEFAULT_GUEST_COOLDOWN_SEC = 5
@@ -85,5 +112,7 @@ class SettingsStore(context: Context) {
         const val DEFAULT_ADMIN_PIN = "1234"
         const val DEFAULT_MATCH_THRESHOLD = 0.55f
         const val DEFAULT_MIN_FACE_WIDTH_RATIO = 0.12f
+        const val DEFAULT_CAMERA_SOURCE = CAMERA_SOURCE_FRONT
+        const val DEFAULT_MIRROR_CAMERA = true
     }
 }

@@ -1,5 +1,6 @@
 *.iml
 .gradle
+/Faculties
 /local.properties
 /.idea/caches
 /.idea/libraries
@@ -13,3 +14,6 @@
 .externalNativeBuild
 .cxx
 local.properties
+skipped_faculty.csv
+review_faculty.csv
+lumo_faculty_import.zip

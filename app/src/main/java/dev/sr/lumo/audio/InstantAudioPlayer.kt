@@ -6,6 +6,7 @@ import android.media.MediaPlayer
 import android.media.SoundPool
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import dev.sr.lumo.data.TeacherProfile
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,6 +14,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -26,15 +31,17 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Plays pre-baked WAV greetings via [SoundPool] for sub-5ms playback (falling back to
- * [MediaPlayer] if missing from SoundPool or larger than 900KB) and bakes missing
- * generic/teacher WAVs offline via [TextToSpeech.synthesizeToFile].
+ * Keeps ONLY `chime.wav` and the 9 generic guest WAVs in [SoundPool] (preventing Android
+ * SoundPool buffer exhaustion for 250+ teachers). Teacher greetings play `chime.wav` via
+ * [SoundPool] followed 110ms later by `filesDir/audio/{audioKey}.wav` via [MediaPlayer],
+ * falling back immediately to [TextToSpeech] if the teacher WAV has not been baked yet.
  */
 class InstantAudioPlayer(
     context: Context,
@@ -57,9 +64,13 @@ class InstantAudioPlayer(
 
     private val soundIds = ConcurrentHashMap<String, Int>()
     private val pendingUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val activeTtsFallbackId = AtomicReference<String?>(null)
     private val bakeMutex = Mutex()
     private val ttsReady = CompletableDeferred<Boolean>()
     private val didSilentWarmup = AtomicBoolean(false)
+
+    private val _bakingProgress = MutableStateFlow(0 to 0)
+    val bakingProgress: StateFlow<Pair<Int, Int>> = _bakingProgress.asStateFlow()
 
     @Volatile
     private var ttsInstance: TextToSpeech? = null
@@ -68,13 +79,21 @@ class InstantAudioPlayer(
     private val mediaPlayerLock = Any()
     private var activeMediaPlayer: MediaPlayer? = null
     private var playbackJob: Job? = null
+    private var backgroundBakeJob: Job? = null
 
     private val utteranceListener = object : UtteranceProgressListener() {
-        override fun onStart(utteranceId: String?) = Unit
+        override fun onStart(utteranceId: String?) {
+            if (utteranceId != null && utteranceId == activeTtsFallbackId.get()) {
+                onSpeakingStateChanged?.invoke(true)
+            }
+        }
 
         override fun onDone(utteranceId: String?) {
             if (utteranceId != null) {
                 pendingUtterances.remove(utteranceId)?.complete(true)
+                if (activeTtsFallbackId.compareAndSet(utteranceId, null)) {
+                    onSpeakingStateChanged?.invoke(false)
+                }
             }
         }
 
@@ -82,12 +101,27 @@ class InstantAudioPlayer(
         override fun onError(utteranceId: String?) {
             if (utteranceId != null) {
                 pendingUtterances.remove(utteranceId)?.complete(false)
+                if (activeTtsFallbackId.compareAndSet(utteranceId, null)) {
+                    onSpeakingStateChanged?.invoke(false)
+                }
             }
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
             if (utteranceId != null) {
                 pendingUtterances.remove(utteranceId)?.complete(false)
+                if (activeTtsFallbackId.compareAndSet(utteranceId, null)) {
+                    onSpeakingStateChanged?.invoke(false)
+                }
+            }
+        }
+
+        override fun onStop(utteranceId: String?, interrupted: Boolean) {
+            if (utteranceId != null) {
+                pendingUtterances.remove(utteranceId)?.complete(false)
+                if (activeTtsFallbackId.compareAndSet(utteranceId, null)) {
+                    onSpeakingStateChanged?.invoke(false)
+                }
             }
         }
     }
@@ -105,7 +139,7 @@ class InstantAudioPlayer(
 
     private suspend fun initializeGenerics() {
         ensureChimeWav()
-        loadExistingWavs()
+        loadGenericSoundPoolWavs()
         if (isReleased) return
 
         val currentSlot = currentTimeSlot()
@@ -121,10 +155,10 @@ class InstantAudioPlayer(
         if (missingGenerics.isNotEmpty()) {
             for ((key, phrase) in missingGenerics) {
                 if (isReleased) break
-                val baked = synthesizeAndLoad(key, phrase)
+                val baked = synthesizeToWav(key, phrase, loadIntoSoundPool = true)
                 if (baked == null) break
             }
-            loadExistingWavs()
+            loadGenericSoundPoolWavs()
         }
     }
 
@@ -132,14 +166,64 @@ class InstantAudioPlayer(
         withContext(Dispatchers.IO) {
             if (isReleased) return@withContext
             val cleanName = spokenName.trim().ifEmpty { "Teacher" }
-            val entries = listOf(
-                "morning_$teacherId" to "Good morning, $cleanName!",
-                "afternoon_$teacherId" to "Good afternoon, $cleanName!",
-                "evening_$teacherId" to "Good evening, $cleanName!"
-            )
-            for ((key, phrase) in entries) {
+            val currentSlot = currentTimeSlot()
+            val orderedSlots = listOf(currentSlot) + TIME_SLOTS.filterNot { it == currentSlot }
+            for (slot in orderedSlots) {
                 if (isReleased) break
-                synthesizeAndLoad(key, phrase, overwrite = true)
+                val key = "${slot}_$teacherId"
+                val phrase = greetingPhraseForSlot(slot, cleanName)
+                synthesizeToWav(key, phrase, overwrite = true, loadIntoSoundPool = false)
+            }
+        }
+    }
+
+    fun enqueueBackgroundBaking(teachers: List<TeacherProfile>) {
+        if (isReleased) return
+        backgroundBakeJob?.cancel()
+        if (teachers.isEmpty()) {
+            _bakingProgress.value = 0 to 0
+            return
+        }
+
+        val snapshot = teachers.toList()
+        backgroundBakeJob = scope.launch {
+            val totalCount = snapshot.size * TIME_SLOTS.size
+            val currentSlot = currentTimeSlot()
+            val orderedSlots = listOf(currentSlot) + TIME_SLOTS.filterNot { it == currentSlot }
+
+            var readyCount = 0
+            for (slot in orderedSlots) {
+                for (teacher in snapshot) {
+                    val file = File(audioDir, "${slot}_${teacher.id}.wav")
+                    if (file.isFile && file.length() > WAV_HEADER_BYTES) {
+                        readyCount++
+                    }
+                }
+            }
+            _bakingProgress.value = readyCount to totalCount
+            if (readyCount >= totalCount) return@launch
+
+            for (slot in orderedSlots) {
+                for (teacher in snapshot) {
+                    if (isReleased || !isActive) return@launch
+                    val key = "${slot}_${teacher.id}"
+                    val outFile = File(audioDir, "$key.wav")
+                    if (outFile.isFile && outFile.length() > WAV_HEADER_BYTES) {
+                        continue
+                    }
+                    val cleanName = teacher.spokenName.trim()
+                        .ifEmpty { teacher.displayName.trim() }
+                        .ifEmpty { "Teacher" }
+                    val phrase = greetingPhraseForSlot(slot, cleanName)
+                    val baked = synthesizeToWav(key, phrase, overwrite = false, loadIntoSoundPool = false)
+                    if (baked != null) {
+                        readyCount++
+                        _bakingProgress.value = readyCount.coerceAtMost(totalCount) to totalCount
+                    } else if (ttsInstance == null) {
+                        // TTS engine unavailable; abort remaining background synthesis cleanly.
+                        return@launch
+                    }
+                }
             }
         }
     }
@@ -149,17 +233,13 @@ class InstantAudioPlayer(
         val cleanName = spokenName.trim().ifEmpty { "Teacher" }
         scope.launch {
             val tts = ensureTts() ?: return@launch
-            val greeting = when (currentTimeSlot()) {
-                "morning" -> "Good morning, $cleanName!"
-                "afternoon" -> "Good afternoon, $cleanName!"
-                else -> "Good evening, $cleanName!"
-            }
+            val greeting = greetingPhraseForSlot(currentTimeSlot(), cleanName)
             tts.speak(greeting, TextToSpeech.QUEUE_FLUSH, null, "preview_${System.nanoTime()}")
         }
     }
 
     fun removeTeacherAudio(teacherId: String) {
-        for (slot in listOf("morning", "afternoon", "evening")) {
+        for (slot in TIME_SLOTS) {
             val key = "${slot}_$teacherId"
             soundIds.remove(key)?.let { sampleId ->
                 if (!isReleased) {
@@ -180,21 +260,25 @@ class InstantAudioPlayer(
         }
         soundIds.clear()
         ensureChimeWav()
-        loadExistingWavs()
+        loadGenericSoundPoolWavs()
     }
 
-    fun play(audioKey: String) {
+    fun play(audioKey: String, fallbackText: String = "") {
         if (isReleased) return
         val audioFile = File(audioDir, "$audioKey.wav")
         val fileExists = audioFile.isFile && audioFile.length() > WAV_HEADER_BYTES
-        val voiceSoundId = soundIds[audioKey]
-        if (voiceSoundId == null && !fileExists) return
+        val isSoundPoolEligible = audioKey in SOUNDPOOL_ALLOWED_KEYS
+        val voiceSoundId = if (isSoundPoolEligible) soundIds[audioKey] else null
 
-        val useMediaPlayer = voiceSoundId == null || (fileExists && audioFile.length() > MAX_SOUNDPOOL_BYTES)
+        if (!fileExists && voiceSoundId == null && fallbackText.isBlank()) return
+
         val chimeId = soundIds[CHIME_KEY]
 
         playbackJob?.cancel()
         releaseActiveMediaPlayer()
+        activeTtsFallbackId.set(null)
+        ttsInstance?.stop()
+
         if (chimeId != null) {
             soundPool.play(chimeId, 0.45f, 0.45f, 1, 0, 1f)
         }
@@ -205,64 +289,109 @@ class InstantAudioPlayer(
             }
             if (isReleased) return@launch
 
-            onSpeakingStateChanged?.invoke(true)
-            if (useMediaPlayer && fileExists) {
-                playViaMediaPlayer(audioFile)
-            } else if (voiceSoundId != null) {
+            if (isSoundPoolEligible && voiceSoundId != null &&
+                (!fileExists || audioFile.length() <= MAX_SOUNDPOOL_BYTES)
+            ) {
+                onSpeakingStateChanged?.invoke(true)
                 soundPool.play(voiceSoundId, 1f, 1f, 1, 0, 1f)
                 val durationMs = estimateWavDurationMs(audioFile)
                 delay(durationMs)
                 if (!isReleased) {
                     onSpeakingStateChanged?.invoke(false)
                 }
+            } else if (fileExists) {
+                onSpeakingStateChanged?.invoke(true)
+                val started = playViaMediaPlayer(audioFile)
+                if (!started) {
+                    if (fallbackText.isNotBlank()) {
+                        speakFallbackViaTts(audioKey, fallbackText)
+                    } else {
+                        onSpeakingStateChanged?.invoke(false)
+                    }
+                }
+            } else if (fallbackText.isNotBlank()) {
+                speakFallbackViaTts(audioKey, fallbackText)
             } else {
                 onSpeakingStateChanged?.invoke(false)
             }
         }
     }
 
-    private fun playViaMediaPlayer(audioFile: File) {
-        if (isReleased) return
+    private suspend fun speakFallbackViaTts(audioKey: String, fallbackText: String) {
+        if (isReleased || fallbackText.isBlank()) {
+            onSpeakingStateChanged?.invoke(false)
+            return
+        }
+        val tts = ensureTts()
+        if (tts == null || isReleased) {
+            onSpeakingStateChanged?.invoke(false)
+            return
+        }
+        activeTtsFallbackId.set(audioKey)
+        onSpeakingStateChanged?.invoke(true)
+        val result = tts.speak(fallbackText, TextToSpeech.QUEUE_FLUSH, null, audioKey)
+        if (result != TextToSpeech.SUCCESS) {
+            activeTtsFallbackId.compareAndSet(audioKey, null)
+            onSpeakingStateChanged?.invoke(false)
+        }
+    }
+
+    private fun playViaMediaPlayer(audioFile: File): Boolean {
+        if (isReleased) return false
         val player = MediaPlayer()
-        try {
+        return try {
             player.setAudioAttributes(audioAttributes)
             player.setDataSource(audioFile.absolutePath)
             player.setOnCompletionListener { mp ->
                 synchronized(mediaPlayerLock) {
                     if (activeMediaPlayer === mp) activeMediaPlayer = null
                 }
-                runCatching { mp.release() }
+                runCatching {
+                    mp.reset()
+                    mp.release()
+                }
                 onSpeakingStateChanged?.invoke(false)
             }
             player.setOnErrorListener { mp, _, _ ->
                 synchronized(mediaPlayerLock) {
                     if (activeMediaPlayer === mp) activeMediaPlayer = null
                 }
-                runCatching { mp.release() }
+                runCatching {
+                    mp.reset()
+                    mp.release()
+                }
                 onSpeakingStateChanged?.invoke(false)
                 true
             }
             player.prepare()
             synchronized(mediaPlayerLock) {
                 if (isReleased) {
-                    runCatching { player.release() }
-                    return
+                    runCatching {
+                        player.reset()
+                        player.release()
+                    }
+                    return false
                 }
                 activeMediaPlayer?.let { prev ->
                     runCatching {
                         if (prev.isPlaying) prev.stop()
+                        prev.reset()
                         prev.release()
                     }
                 }
                 activeMediaPlayer = player
             }
             player.start()
+            true
         } catch (_: Throwable) {
             synchronized(mediaPlayerLock) {
                 if (activeMediaPlayer === player) activeMediaPlayer = null
             }
-            runCatching { player.release() }
-            onSpeakingStateChanged?.invoke(false)
+            runCatching {
+                player.reset()
+                player.release()
+            }
+            false
         }
     }
 
@@ -271,6 +400,7 @@ class InstantAudioPlayer(
             activeMediaPlayer?.let { mp ->
                 runCatching {
                     if (mp.isPlaying) mp.stop()
+                    mp.reset()
                     mp.release()
                 }
                 activeMediaPlayer = null
@@ -313,18 +443,17 @@ class InstantAudioPlayer(
         val buffer = ByteBuffer.allocate(WAV_HEADER_BYTES.toInt() + pcmBytes)
             .order(ByteOrder.LITTLE_ENDIAN)
 
-        // Standard 44-byte RIFF/WAVE PCM mono 16-bit header
         buffer.put("RIFF".toByteArray(Charsets.US_ASCII))
         buffer.putInt(36 + pcmBytes)
         buffer.put("WAVE".toByteArray(Charsets.US_ASCII))
         buffer.put("fmt ".toByteArray(Charsets.US_ASCII))
-        buffer.putInt(16) // PCM subchunk size
-        buffer.putShort(1) // PCM audio format
-        buffer.putShort(1) // Mono
+        buffer.putInt(16)
+        buffer.putShort(1)
+        buffer.putShort(1)
         buffer.putInt(sampleRate)
-        buffer.putInt(sampleRate * 2) // Byte rate
-        buffer.putShort(2) // Block align
-        buffer.putShort(16) // Bits per sample
+        buffer.putInt(sampleRate * 2)
+        buffer.putShort(2)
+        buffer.putShort(16)
         buffer.put("data".toByteArray(Charsets.US_ASCII))
         buffer.putInt(pcmBytes)
 
@@ -364,8 +493,10 @@ class InstantAudioPlayer(
     fun release() {
         if (isReleased) return
         isReleased = true
+        backgroundBakeJob?.cancel()
         playbackJob?.cancel()
         releaseActiveMediaPlayer()
+        activeTtsFallbackId.set(null)
         onSpeakingStateChanged?.invoke(false)
         scope.cancel()
         ttsReady.complete(false)
@@ -380,18 +511,12 @@ class InstantAudioPlayer(
         ttsInstance = null
     }
 
-    private fun loadExistingWavs() {
+    private fun loadGenericSoundPoolWavs() {
         if (isReleased) return
-        val wavFiles = audioDir.listFiles { file ->
-            file.isFile &&
-                file.extension.equals("wav", ignoreCase = true) &&
-                file.length() > WAV_HEADER_BYTES &&
-                file.length() <= MAX_SOUNDPOOL_BYTES
-        } ?: return
-
-        for (file in wavFiles) {
-            val key = file.nameWithoutExtension
-            if (!soundIds.containsKey(key)) {
+        for (key in SOUNDPOOL_ALLOWED_KEYS) {
+            if (soundIds.containsKey(key)) continue
+            val file = File(audioDir, "$key.wav")
+            if (file.isFile && file.length() > WAV_HEADER_BYTES && file.length() <= MAX_SOUNDPOOL_BYTES) {
                 val id = soundPool.load(file.absolutePath, 1)
                 if (id != 0) {
                     soundIds[key] = id
@@ -400,16 +525,17 @@ class InstantAudioPlayer(
         }
     }
 
-    private suspend fun synthesizeAndLoad(
+    private suspend fun synthesizeToWav(
         key: String,
         phrase: String,
-        overwrite: Boolean = false
+        overwrite: Boolean = false,
+        loadIntoSoundPool: Boolean = false
     ): File? {
         return bakeMutex.withLock {
             if (isReleased) return@withLock null
             val outFile = File(audioDir, "$key.wav")
             if (!overwrite && outFile.exists() && outFile.length() > WAV_HEADER_BYTES) {
-                if (!soundIds.containsKey(key)) {
+                if (loadIntoSoundPool && key in SOUNDPOOL_ALLOWED_KEYS && !soundIds.containsKey(key)) {
                     val id = soundPool.load(outFile.absolutePath, 1)
                     if (id != 0) soundIds[key] = id
                 }
@@ -435,9 +561,11 @@ class InstantAudioPlayer(
             pendingUtterances.remove(utteranceId)
 
             if (succeeded && outFile.exists() && outFile.length() > WAV_HEADER_BYTES) {
-                val id = soundPool.load(outFile.absolutePath, 1)
-                if (id != 0) {
-                    soundIds[key] = id
+                if (loadIntoSoundPool && key in SOUNDPOOL_ALLOWED_KEYS) {
+                    val id = soundPool.load(outFile.absolutePath, 1)
+                    if (id != 0) {
+                        soundIds[key] = id
+                    }
                 }
                 outFile
             } else {
@@ -481,6 +609,12 @@ class InstantAudioPlayer(
         return if (ttsReady.await()) ttsInstance else null
     }
 
+    private fun greetingPhraseForSlot(slot: String, cleanName: String): String = when (slot) {
+        "morning" -> "Good morning, $cleanName!"
+        "afternoon" -> "Good afternoon, $cleanName!"
+        else -> "Good evening, $cleanName!"
+    }
+
     private fun currentTimeSlot(): String {
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         return when {
@@ -500,6 +634,8 @@ class InstantAudioPlayer(
         private const val MIN_SPEAKING_MS = 800L
         private const val MAX_SPEAKING_MS = 6_000L
 
+        private val TIME_SLOTS = listOf("morning", "afternoon", "evening")
+
         private val GENERIC_PHRASES = listOf(
             "morning_sir" to "Good morning, Sir!",
             "morning_madam" to "Good morning, Madam!",
@@ -511,5 +647,8 @@ class InstantAudioPlayer(
             "evening_madam" to "Good evening, Madam!",
             "evening_welcome" to "Good evening! Welcome!"
         )
+
+        private val SOUNDPOOL_ALLOWED_KEYS: Set<String> =
+            setOf(CHIME_KEY) + GENERIC_PHRASES.map { it.first }
     }
 }
